@@ -1,0 +1,9 @@
+Download from: winlibs.com → grab the latest GCC + MinGW-w64 (64-bit, UCRT) zip
+Extract to C:\mingw64, then add to PATH:
+
+Search "Environment Variables" in Start
+Edit Path → Add C:\mingw64\bin
+Open a new CMD and test:
+
+
+Set-Location -LiteralPath 'C:\ForFun'; $env:PATH = 'C:\mingw64\bin;' + $env:PATH; g++ -std=c++17 -O2 -Wall Main.cpp -I./include -L./lib -lraylib -lopengl32 -lgdi32 -lwinmm -o TftGame.exe; .\TftGame.exe
