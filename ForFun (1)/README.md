@@ -21,10 +21,10 @@ pacman -S --needed mingw-w64-x86_64-toolchain
 ```powershell
 cd 'D:\ForFun (1)'
 # Option A: link with the static libraylib.a
-g++ -std=c++17 -Wall -I"D:\ForFun (1)\include" -L"D:\ForFun (1)\lib" Main.cpp -o TftGame.exe -lraylib -lopengl32 -lgdi32 -lwinmm -luser32 -lshell32 -lws2_32 -static-libgcc -static-libstdc++
+g++ -std=c++17 -Wall -I"D:\ForFun (1)\include" -L"D:\ForFun (1)\lib" source\Main.cpp -o TftGame.exe -lraylib -lopengl32 -lgdi32 -lwinmm -luser32 -lshell32 -lws2_32 -static-libgcc -static-libstdc++
 
 # Option B: if you prefer to explicitly pass the library file
-g++ -std=c++17 -Wall -I"D:\ForFun (1)\include" "D:\ForFun (1)\lib\libraylib.a" Main.cpp -o TftGame.exe -lopengl32 -lgdi32 -lwinmm -luser32 -lshell32 -lws2_32
+g++ -std=c++17 -Wall -I"D:\ForFun (1)\include" "D:\ForFun (1)\lib\libraylib.a" source\Main.cpp -o TftGame.exe -lopengl32 -lgdi32 -lwinmm -luser32 -lshell32 -lws2_32
 ```
 
 4) If the build succeeds and you used the dynamic `raylib.dll`, copy the DLL next to the exe before running (not needed for a fully static link):

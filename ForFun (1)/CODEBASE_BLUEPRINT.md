@@ -18,23 +18,26 @@ A Teamfight Tactics (TFT) inspired tower defense game built with C++17 and rayli
 
 ```
 Root/
-├── Main.cpp               — Entry point
-├── playtest.cpp           — Headless balance testing (DPS/TTK calculations)
-├── Component.h            — Enums, constants, Stats struct, base Component
-├── Entity.h               — Entity, Creep (+ 15 subclasses), Projectile, DamagePopup
-├── Stats.h                — StatRegistry (20 champions), DPS/TTK helpers
-├── Champion.h             — Champion base class (Attack, CastUltimate, etc.)
-├── GameEngine.h           — Game loop, input, wave spawning, rendering (~1116 lines)
-├── TftGame.h              — ShopManager, TraitManager, ShopItem
-└── Champions/
-    ├── Rangers.h          — Ashe, Caitlyn, Jinx, Vayne, Ezreal, Draven
-    ├── Warriors.h         — Garen, Sett, Zed, Yasuo, Riven
-    ├── Mages.h            — Diana, Lux, Annie, Sona, Morgana
-    ├── Tanks.h            — Leona, Thresh
-    └── Ionia.h            — Irelia, Katarina
+├── source/
+│   ├── Main.cpp           — Entry point
+│   ├── playtest.cpp       — Headless balance testing (DPS/TTK calculations)
+│   └── Main_test.cpp      — Test harness / development runner
+├── include/
+│   ├── Champion.h         — Champion base class (Attack, CastUltimate, etc.)
+│   ├── Component.h        — Enums, constants, Stats struct, base Component
+│   ├── Entity.h           — Entity, Creep (+ 15 subclasses), Projectile, DamagePopup
+│   ├── Stats.h            — StatRegistry (20 champions), DPS/TTK helpers
+│   ├── GameEngine.h       — Game loop, input, wave spawning, rendering (~1116 lines)
+│   ├── TftGame.h          — ShopManager, TraitManager, ShopItem
+│   └── Champions/
+│       ├── Rangers.h      — Ashe, Caitlyn, Jinx, Vayne, Ezreal, Draven
+│       ├── Warriors.h     — Garen, Sett, Zed, Yasuo, Riven
+│       ├── Mages.h        — Diana, Lux, Annie, Sona, Morgana
+│       ├── Tanks.h        — Leona, Thresh
+│       └── Ionia.h        — Irelia, Katarina
 ```
 
-> **Note:** `Champion.h` was extracted from `Entity.h` as a dedicated base class file. All champion subclasses now live in `Champions/` subdirectory, each `#include "../Champion.h"`.
+> **Note:** `Champion.h` was extracted from `Entity.h` as a dedicated base class file. All champion subclasses now live in `include/Champions/` subdirectory and include `Champion.h` from the shared include path.
 
 ---
 
