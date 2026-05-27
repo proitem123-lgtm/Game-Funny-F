@@ -59,9 +59,8 @@ public:
     };
 
     // Reroll shop with odds influenced by player level
+    // NOTE: Gold is NOT deducted here. The caller (HandleInput) handles gold deduction.
     void Reroll(std::vector<ShopItem>& currentShop, int playerLevel) {
-        if (gold < 2) return;
-        gold -= 2;
         currentShop.clear();
         for(int i=0; i<5; i++) {
             int roll = rand() % 100;

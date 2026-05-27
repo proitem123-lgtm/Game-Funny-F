@@ -1,9 +1,20 @@
 #include "Entity.h"
+#include "Champion.h"
+#include "Champions/Rangers.h"
+#include "Champions/Warriors.h"
+#include "Champions/Mages.h"
+#include "Champions/Tanks.h"
+#include "Champions/Ionia.h"
 #include "TftGame.h"
+#include <unordered_map>
+#include <functional>
 #include <cfloat>
+#include <ctime>
+#include <cstdlib>
 #include "Component.h"
 
 #define MAX_BENCH_SIZE 9
+
 
 class Game {
 private:
@@ -36,51 +47,40 @@ private:
     Texture2D obstacleIcon;
     Texture2D wolfTexture;
     Texture2D bossTexture;
+    Texture2D slashTexture;
     Vector2 pathStart = {0, 0};
     Vector2 pathEnd = {0, 0};
 
     int playerHP = 100;
-    int creepsToSpawn = 10;
+    int creepsToSpawn = 8; // fewer creeps on round 1 to ease difficulty
     int creepsSpawned = 0;
     int waveNumber = 1; // current wave/round
     float spawnTimer = 0.0f;
     float spawnInterval = 2.0f;
     // scaling factors applied per wave
-    float hpPerWaveMultiplier = 1.15f; // +15% HP per wave
-    float resistPerWaveAdd = 5.0f; // +5 armor & magic resist per wave
+    float hpPerWaveMultiplier = 1.08f; // +8% HP per wave (so early waves are easier)
+    float resistPerWaveAdd = 3.0f; // +3 armor & magic resist per wave
+    float initialWaveHpMultiplier = 0.77f; // increased 10% to make wave 1 slightly harder
     // Player level / XP for shop odds
     int playerLevel = 1;
     int playerXP = 0;
     int xpToNextLevel = 4; // simple curve
+    int lastInterestAwarded = 0;
     // Projectiles spawned by champions
     std::vector<std::unique_ptr<Projectile>> projectiles;
     // Visual effects for merges
     struct MergeEffect { Vector2 pos; float life; float duration; };
     std::vector<MergeEffect> mergeEffects;
+    // Floating damage popups
+    std::vector<DamagePopup> damagePopups;
 
     // Helper factory to instantiate a Champion by its name (used by shop buy logic)
+    // Factory map for champion instantiation. Register lambdas in the Game() constructor.
+    std::unordered_map<std::string, std::function<Champion*()>> champFactory;
+
     Champion* InstantiateChampionByName(const std::string &champName) {
-        if (champName == "Ashe") return new Ashe();
-        if (champName == "Garen") return new Garen();
-        if (champName == "Irelia") return new Irelia();
-        if (champName == "Caitlyn") return new Caitlyn();
-        if (champName == "Sett") return new Sett();
-        if (champName == "Diana") return new Diana();
-        if (champName == "Annie") return new Annie();
-        if (champName == "Lux") return new Lux();
-        if (champName == "Leona") return new Leona();
-        if (champName == "Jinx") return new Jinx();
-        if (champName == "Vayne") return new Vayne();
-        if (champName == "Zed") return new Zed();
-        if (champName == "Yasuo") return new Yasuo();
-        if (champName == "Sona") return new Sona();
-        if (champName == "Morgana") return new Morgana();
-        if (champName == "Riven") return new Riven();
-        if (champName == "Katarina") return new Katarina();
-        if (champName == "Ezreal") return new Ezreal();
-        if (champName == "Thresh") return new Thresh();
-        if (champName == "Draven") return new Draven();
-        // Unknown name
+        auto it = champFactory.find(champName);
+        if (it != champFactory.end()) return it->second();
         return nullptr;
     }
 
@@ -139,6 +139,7 @@ private:
             base->starLevel = star + 1;
             base->stats.ad *= 2.0f;
             base->stats.hp *= 2.0f;
+            base->stats.maxHp *= 2.0f; // also scale maxHp so health bars remain consistent
 
             std::cout << "Merged 3 x " << name << " -> " << base->name << " (star " << base->starLevel << ")\n";
 
@@ -160,11 +161,34 @@ public:
     Game() {
         InitWindow(1280, 720, "TFT-TD Raylib Edition");
         SetTargetFPS(60);
+        // Seed RNG so initial shop isn't identical each run
+        srand((unsigned)time(nullptr));
+    // Register champion factory lambdas so new champions can be added without editing the instantiation code
+    champFactory.emplace("Ashe", []() -> Champion* { return new Ashe(); });
+    champFactory.emplace("Garen", []() -> Champion* { return new Garen(); });
+    champFactory.emplace("Irelia", []() -> Champion* { return new Irelia(); });
+    champFactory.emplace("Caitlyn", []() -> Champion* { return new Caitlyn(); });
+    champFactory.emplace("Sett", []() -> Champion* { return new Sett(); });
+    champFactory.emplace("Diana", []() -> Champion* { return new Diana(); });
+    champFactory.emplace("Annie", []() -> Champion* { return new Annie(); });
+    champFactory.emplace("Lux", []() -> Champion* { return new Lux(); });
+    champFactory.emplace("Leona", []() -> Champion* { return new Leona(); });
+    champFactory.emplace("Jinx", []() -> Champion* { return new Jinx(); });
+    champFactory.emplace("Vayne", []() -> Champion* { return new Vayne(); });
+    champFactory.emplace("Zed", []() -> Champion* { return new Zed(); });
+    champFactory.emplace("Yasuo", []() -> Champion* { return new Yasuo(); });
+    champFactory.emplace("Sona", []() -> Champion* { return new Sona(); });
+    champFactory.emplace("Morgana", []() -> Champion* { return new Morgana(); });
+    champFactory.emplace("Riven", []() -> Champion* { return new Riven(); });
+    champFactory.emplace("Katarina", []() -> Champion* { return new Katarina(); });
+    champFactory.emplace("Ezreal", []() -> Champion* { return new Ezreal(); });
+    champFactory.emplace("Thresh", []() -> Champion* { return new Thresh(); });
+    champFactory.emplace("Draven", []() -> Champion* { return new Draven(); });
         // Load prototype champion icons after window is ready
         for (auto &item : shop.pool) {
             if (item.champion) item.champion->LoadIcon();
         }
-    shop.Reroll(currentShop, playerLevel);
+        shop.Reroll(currentShop, playerLevel);
 
         // preload common textures for creeps and obstacles
         wolfTexture = LoadTexture("assets/wolf.png");
@@ -202,6 +226,13 @@ public:
             bossTexture = LoadTextureFromImage(img);
             UnloadImage(img);
         }
+        // load slash texture (for melee visual); placeholder if missing
+        slashTexture = LoadTexture("assets/slash.png");
+        if (slashTexture.id == 0) {
+            Image img = GenImageColor(48, 16, GOLD);
+            slashTexture = LoadTextureFromImage(img);
+            UnloadImage(img);
+        }
 
         pathLayouts = {
             {{0, 2}, {1, 2}, {2, 2}, {3, 2}, {4, 2}, {4, 3}, {5, 3}, {6, 3}, {7, 3}, {8, 3}, {9, 3}, {10, 3}, {11, 3}},
@@ -226,6 +257,20 @@ public:
     Vector2 GetBoardCellCenter(int gx, int gy) const {
         Rectangle cell = GetBoardCellRect(gx, gy);
         return {cell.x + cell.width / 2.0f, cell.y + cell.height / 2.0f};
+    }
+
+    // Convert board grid coordinates (gx,gy) to world pixel coordinates (center of tile)
+    Vector2 BoardToWorld(const Vector2 &boardPos) const {
+        return GetBoardCellCenter((int)boardPos.x, (int)boardPos.y);
+    }
+
+    // Convert world pixel coordinates to the nearest board cell indices
+    Vector2 WorldToBoard(const Vector2 &worldPos) const {
+        int startX = (1280 - (GRID_WIDTH * TILE_SIZE)) / 2;
+        int startY = 190;
+        int gx = (int)((worldPos.x - startX) / TILE_SIZE);
+        int gy = (int)((worldPos.y - startY) / TILE_SIZE);
+        return {(float)gx, (float)gy};
     }
 
     void SetMapLayout(int index) {
@@ -267,7 +312,11 @@ public:
 
         if (IsMouseButtonPressed(MOUSE_LEFT_BUTTON)) {
             if (CheckCollisionPointRec(mousePos, {1000, 620, 100, 40})) {
-                shop.Reroll(currentShop, playerLevel);
+                // Reroll costs 2 gold
+                if (shop.gold >= 2) {
+                    shop.gold -= 2;
+                    shop.Reroll(currentShop, playerLevel);
+                }
                 return;
             }
             else if (CheckCollisionPointRec(mousePos, {1120, 620, 100, 40})) {
@@ -318,6 +367,8 @@ public:
                                 newChamp->components.push_back(std::make_unique<TransformComponent>(Vector2{(float)(benchStartX + bench.size() * benchSlotSpacing + benchSlotSize / 2), (float)(benchStartY + benchSlotSize / 2)}));
                                 bench.push_back(std::shared_ptr<Champion>(newChamp));
                                 std::cout << "Bought " << tmp.name << " and placed on bench (index: " << bench.size()-1 << ")\n";
+                                // remove bought item from current shop
+                                currentShop.erase(currentShop.begin() + i);
                                 // Try automatic merge after buy
                                 TryMergeByName(tmp.name, 1);
                                 // Gain small XP on buy (example)
@@ -397,9 +448,49 @@ public:
         }
     }
 
+    // Helper: Check if champion is in "frontline zone" (adjacent to path)
+    bool IsChampionInFrontlineZone(Champion* champ) {
+        if (!champ || champ->components.empty()) return false;
+        auto tc = dynamic_cast<TransformComponent*>(champ->components[0].get());
+        if (!tc) return false;
+        
+        Vector2 champPos = tc->position;
+        const float FRONTLINE_THRESHOLD = 120.0f; // pixels near the path are "frontline"
+        
+        // Check distance from champion to any path cell
+        for (auto& pathCell : pathCells) {
+            Vector2 pathCellCenter = GetBoardCellCenter((int)pathCell.x, (int)pathCell.y);
+            if (Vector2Distance(champPos, pathCellCenter) < FRONTLINE_THRESHOLD) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Helper: Check for champions near creep (for aggro detection)
+    Champion* FindNearestChampionToCreep(Creep* creep, float maxDist) {
+        if (!creep) return nullptr;
+        Champion* nearest = nullptr;
+        float bestDist = maxDist;
+        
+        for (auto& champ : board) {
+            if (!champ || !champ->isAlive || champ->components.empty()) continue;
+            auto tc = dynamic_cast<TransformComponent*>(champ->components[0].get());
+            if (!tc) continue;
+            
+            float d = Vector2Distance(creep->position, tc->position);
+            if (d < bestDist) {
+                bestDist = d;
+                nearest = champ.get();
+            }
+        }
+        return nearest;
+    }
+
     void UpdateCombat(float dt) {
         // Spawn creeps
         spawnTimer += dt;
+
         if (creepsSpawned < creepsToSpawn && spawnTimer >= spawnInterval) {
             //Load creep data from layout
             CreepType type = (creepsSpawned % 10 == 9) ? CreepType::BOSS : CreepType::NORMAL;
@@ -441,9 +532,11 @@ public:
                 creep->icon = (type == CreepType::NORMAL) ? wolfTexture : bossTexture;
             }
 
-            // Apply per-wave scaling: increase hp and resist
+                // Apply per-wave scaling: increase hp and resist
             if (creep) {
                 float hpScale = powf(hpPerWaveMultiplier, (float)(waveNumber - 1));
+                // apply an additional easy multiplier for wave 1
+                if (waveNumber == 1) hpScale *= initialWaveHpMultiplier;
                 creep->stats.hp *= hpScale;
                 creep->stats.maxHp *= hpScale;
                 creep->stats.physicalResist += resistPerWaveAdd * (waveNumber - 1);
@@ -466,9 +559,52 @@ public:
             }
         }
 
+        // Before updating creeps: validate aggro targets are still valid (avoid dangling pointers)
+        for (auto &creep : enemies) {
+            if (!creep) continue;
+            if (creep->aggroTarget) {
+                bool found = false;
+                for (auto &ch : board) {
+                    if (ch.get() == creep->aggroTarget) { found = true; break; }
+                }
+                // If aggro target isn't on the board or is dead, clear it to prevent locks
+                if (!found) {
+                    creep->ClearAggroTarget();
+                } else {
+                    // also clear if target marked dead
+                    bool alive = false;
+                    for (auto &ch : board) if (ch.get() == creep->aggroTarget && ch->isAlive) { alive = true; break; }
+                    if (!alive) creep->ClearAggroTarget();
+                }
+            }
+        }
+
         // Update creeps
         for (auto& e : enemies) {
             e->Update(dt);
+        }
+
+        // Creep Aggro Detection: check for champions in frontline zone or nearby
+        for (auto& creep : enemies) {
+            if (!creep->isAlive) continue;
+            
+            // If creep already has a target and it's still alive, maintain aggro
+            if (creep->aggroTarget && creep->aggroTarget->isAlive) {
+                // Keep aggro
+                continue;
+            }
+            
+            // Otherwise, look for a new target
+            creep->ClearAggroTarget();
+            
+            // Search for champions within detection radius
+            Champion* aggroChamp = FindNearestChampionToCreep(creep.get(), creep->aggroDetectionRadius);
+            
+            if (aggroChamp) {
+                // Found a champion in detection range
+                creep->SetAggroTarget(aggroChamp);
+                // Creep will stop moving and attack (handled in Creep::Update)
+            }
         }
 
         // Attack logic (collect projectiles from attacks/ultimates)
@@ -481,7 +617,7 @@ public:
                     auto tc = dynamic_cast<TransformComponent*>(champ->components[0].get());
                     if (tc) p->position = tc->position;
                 }
-                // aim towards nearest creep if any
+                // aim towards nearest creep if any; also set projectile rotation so slash sprites face target
                 if (!enemies.empty()) {
                     // find nearest creep
                     float bestD = FLT_MAX; std::shared_ptr<Creep> best = nullptr;
@@ -491,7 +627,10 @@ public:
                     }
                     if (best) {
                         Vector2 dir = Vector2Normalize(Vector2Subtract(best->position, p->position));
+                        // if projectile is a moving shot, give it velocity
                         p->velocity = Vector2Scale(dir, 600.0f);
+                        // set visual rotation toward target
+                        p->rotation = atan2f(dir.y, dir.x);
                     }
                 }
                 std::cout << "Spawned attack projectile from " << champ->name << "\n";
@@ -501,9 +640,7 @@ public:
             // If champion reached max mana, allow both legacy CastUltimate (immediate effects)
             // and the newer CastUltimateProjectiles() which spawn visible projectiles.
             if (champ->stats.mana >= champ->stats.maxMana) {
-                // call legacy immediate-effect ultimate if implemented
-                champ->CastUltimate(enemies);
-
+                // Use the projectile-based ultimate API only
                 auto ultProj = champ->CastUltimateProjectiles();
                 for (auto &p : ultProj) {
                     // only set spawn position to champion if projectile didn't specify its own center
@@ -521,6 +658,7 @@ public:
                             if (strongest && p->areaRadius == 0.0f) {
                                 Vector2 dir = Vector2Normalize(Vector2Subtract(strongest->position, p->position));
                                 p->velocity = Vector2Scale(dir, 700.0f);
+                                p->rotation = atan2f(dir.y, dir.x);
                             }
                         }
                         // AoE projectiles keep zero velocity so the game applies AoE while lifetime expires
@@ -539,6 +677,10 @@ public:
     // remove finished effects
     mergeEffects.erase(std::remove_if(mergeEffects.begin(), mergeEffects.end(), [](const MergeEffect &m){ return m.life >= m.duration; }), mergeEffects.end());
 
+    // Update damage popups
+    for (auto &dp : damagePopups) dp.life += dt;
+    damagePopups.erase(std::remove_if(damagePopups.begin(), damagePopups.end(), [](const DamagePopup &d){ return d.life >= d.duration; }), damagePopups.end());
+
         // Resolve projectile collisions and AoE
         std::vector<int> projToRemove;
         for (size_t pi = 0; pi < projectiles.size(); ++pi) {
@@ -550,9 +692,13 @@ public:
                     for (auto &e : enemies) {
                         Vector2 epos = e->position;
                         if (Vector2Distance(epos, p->position) <= p->areaRadius) {
+                            float before = e->stats.hp;
                             e->stats.hp -= p->damage;
+                            int delta = (int)fmaxf(0.0f, before - e->stats.hp);
+                            // spawn a damage popup at the world position using effective delta
+                            if (delta > 0) damagePopups.emplace_back(epos, delta, p->isMagicDamage);
                             if (p->applyFreeze) {
-                                e->freezeTimer = p->freezeDuration;
+                                e->statusEffects.push_back({StatusEffectType::Stun, p->freezeDuration, 1.0f});
                             }
                             if (e->stats.hp <= 0) e->isAlive = false;
                         }
@@ -571,14 +717,20 @@ public:
                     if (p->areaRadius > 0.0f) {
                         for (auto &e2 : enemies) {
                             if (Vector2Distance(e2->position, p->position) <= p->areaRadius) {
+                                float before = e2->stats.hp;
                                 e2->stats.hp -= p->damage;
-                                if (p->applyFreeze) e2->freezeTimer = p->freezeDuration;
+                                int delta = (int)fmaxf(0.0f, before - e2->stats.hp);
+                                if (delta > 0) damagePopups.emplace_back(e2->position, delta, p->isMagicDamage);
+                                if (p->applyFreeze) e2->statusEffects.push_back({StatusEffectType::Stun, p->freezeDuration, 1.0f});
                                 if (e2->stats.hp <= 0) e2->isAlive = false;
                             }
                         }
                     } else {
+                        float before = e->stats.hp;
                         e->stats.hp -= p->damage;
-                        if (p->applyFreeze) e->freezeTimer = p->freezeDuration;
+                        int delta = (int)fmaxf(0.0f, before - e->stats.hp);
+                        if (delta > 0) damagePopups.emplace_back(e->position, delta, p->isMagicDamage);
+                        if (p->applyFreeze) e->statusEffects.push_back({StatusEffectType::Stun, p->freezeDuration, 1.0f});
                         if (e->stats.hp <= 0) e->isAlive = false;
                     }
                     projToRemove.push_back((int)pi);
@@ -615,6 +767,9 @@ public:
             // bump wave and slowly increase creep count
             waveNumber++;
             creepsToSpawn = 10 + (waveNumber - 1) * 2;
+            // Award interest: +1 gold per 10 gold on hand, capped at +5
+            lastInterestAwarded = std::min(5, shop.gold / 10);
+            if (lastInterestAwarded > 0) shop.gold += lastInterestAwarded;
             // reset spawn counters for next combat
             creepsSpawned = 0;
             spawnTimer = 0.0f;
@@ -666,8 +821,13 @@ public:
 
         // Vẽ nút Reroll
         Rectangle rerollBtn = {1000.0f, (float)shopStartY + 20.0f, 120.0f, 40.0f};
-        DrawRectangleRec(rerollBtn, GOLD);
-        DrawText("Reroll (2g)", 1010, shopStartY + 30, 15, BLACK);
+        if (shop.gold >= 2) {
+            DrawRectangleRec(rerollBtn, GOLD);
+            DrawText("Reroll (2g)", 1010, shopStartY + 30, 15, BLACK);
+        } else {
+            DrawRectangleRec(rerollBtn, Fade(DARKGRAY, 0.8f));
+            DrawText("Reroll (2g)", 1010, shopStartY + 30, 15, GRAY);
+        }
 
         // Vẽ nút Mua XP
         Rectangle xpBtn = {1130.0f, (float)shopStartY + 20.0f, 120.0f, 40.0f};
@@ -683,6 +843,7 @@ public:
         
         // Hiển thị Vàng tại khu vực shop
         DrawText(TextFormat("Gold: %i", shop.gold), 20, 650, 20, YELLOW);
+        if (lastInterestAwarded > 0) DrawText(TextFormat("(+%i interest)", lastInterestAwarded), 110, 650, 16, SKYBLUE);
     DrawText(TextFormat("HP: %i", playerHP), 20, 680, 20, RED);
     DrawText(TextFormat("Level: %i  XP: %i/%i", playerLevel, playerXP, xpToNextLevel), 200, 650, 18, WHITE);
     }
@@ -858,6 +1019,7 @@ public:
         // Debug overlay: if mouse hovering over a board champion, show DPS and estimated TTK
         Vector2 mpos = GetMousePosition();
         bool drewDebug = false;
+        (void)drewDebug; // suppress unused warning
         for (auto &c : board) {
             if (c->components.empty()) continue;
             auto tc = dynamic_cast<TransformComponent*>(c->components[0].get());
@@ -889,11 +1051,28 @@ public:
             // Draw a short trail in the projectile's movement direction
             Vector2 trailEnd = {renderPos.x - p->velocity.x * 0.03f, renderPos.y - p->velocity.y * 0.03f};
             DrawLineEx(trailEnd, renderPos, fmaxf(1.0f, p->radius * 0.6f), ORANGE);
-            // Draw main projectile as bright red with small white core
-            DrawCircleV(renderPos, p->radius + 2.0f, RED);
-            DrawCircleV(renderPos, p->radius * 0.5f, WHITE);
-            if (p->areaRadius > 0.0f) {
-                DrawCircleLines((int)renderPos.x, (int)renderPos.y, p->areaRadius, ORANGE);
+            if (p->isSlash && slashTexture.id != 0) {
+                float iw = (float)slashTexture.width;
+                float ih = (float)slashTexture.height;
+                // emphasize slash: scale up and add glow based on remaining lifetime
+                float lifeFrac = fmaxf(0.0f, p->lifetime / 0.2f); // assume slashes ~0.12s, normalize by 0.2
+                // make slash thinner by reducing base scale multiplier and glow
+                float baseScale = (p->areaRadius > 0.0f) ? (p->areaRadius * 1.0f / ih) : (p->radius * 0.9f / ih);
+                float scale = baseScale * (1.0f + 0.16f * (1.0f - lifeFrac));
+                Rectangle src = {0, 0, iw, ih};
+                Rectangle dst = {renderPos.x - (iw*scale)/2.0f, renderPos.y - (ih*scale)/2.0f, iw*scale, ih*scale};
+                float deg = p->rotation * 180.0f / PI;
+                // subtle glow ring under the slash
+                Color glow = Fade(GOLD, 0.16f * (1.0f - lifeFrac));
+                DrawCircleV(renderPos, (iw*scale)/2.0f * 0.5f, glow);
+                DrawTexturePro(slashTexture, src, dst, {iw*scale/2.0f, ih*scale/2.0f}, deg, WHITE);
+            } else {
+                // Draw main projectile as bright red with small white core
+                DrawCircleV(renderPos, p->radius + 2.0f, RED);
+                DrawCircleV(renderPos, p->radius * 0.5f, WHITE);
+                if (p->areaRadius > 0.0f) {
+                    DrawCircleLines((int)renderPos.x, (int)renderPos.y, p->areaRadius, ORANGE);
+                }
             }
         }
 
@@ -905,6 +1084,14 @@ public:
             Vector2 renderPos = {startX + me.pos.x, startY + me.pos.y};
             DrawCircleLines((int)renderPos.x, (int)renderPos.y, radius, col);
             DrawCircle((int)renderPos.x, (int)renderPos.y, 4.0f * (1.0f - t), col);
+        }
+
+        // Draw damage popups
+        for (auto &dp : damagePopups) {
+            float t = dp.life / dp.duration;
+            Vector2 pos = {startX + dp.position.x, startY + dp.position.y - t * 30.0f};
+            Color col = dp.isMagic ? Fade(SKYBLUE, 1.0f - t) : Fade(ORANGE, 1.0f - t);
+            DrawText(TextFormat("%i", dp.value), (int)pos.x, (int)pos.y, 16, col);
         }
 
         DrawShopUI();
