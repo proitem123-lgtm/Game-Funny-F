@@ -1,4 +1,4 @@
-// Authoritative Entity header
+#pragma once
 #pragma once
 
 #include "Component.h"
@@ -49,6 +49,8 @@ public:
     bool isSlash = false; // visual flag for melee slash
     float rotation = 0.0f; // orientation for sprite rendering (radians)
     bool isMagicDamage = false; // whether this projectile deals magic-type damage
+    bool hitsChampions = false; // true for creep projectiles that damage champions
+    Color projectileColor = {255, 100, 100, 255}; // unique color per champion (default reddish)
 
     Projectile() = default;
     Projectile(const Vector2 &pos, const Vector2 &vel, float r, int dmg, float aoe)
@@ -96,7 +98,7 @@ public:
     float aggroDetectionRadius = 150.0f; // radius to detect nearby champions
     Entity* aggroTarget = nullptr; // champion that this creep is attacking
     float aggroAttackTimer = 0.0f; // cooldown for creep attacks
-    float aggroAttackSpeed = 1.0f; // attacks per second
+    float aggroAttackSpeed = 5.0f; // attacks per second (high frequency for better gameplay)
     int aggroDamage = 15; // base damage creep deals to champions
 
     Creep() = default;
@@ -105,6 +107,7 @@ public:
         name = (t == CreepType::NORMAL) ? "Creep" : "Boss";
         components.push_back(std::make_unique<TransformComponent>(Vector2{0,0}));
     }
+
 
     void Update(float dt) override {
         // Update status effects: decrease timers and apply movement blocking on Stun
@@ -122,21 +125,17 @@ public:
             return;
         }
 
-        // If has aggro target and it's still alive, maintain aggro
+        // Allow creeps to move and attack at the same time, but slow down if attacking
+        float moveSpeed = speed;
         if (aggroTarget && aggroTarget->isAlive) {
-            if (!components.empty()) {
-                auto tc = dynamic_cast<TransformComponent*>(components[0].get()); if (tc) tc->position = position;
-            }
-            // Stay in place and continue attacking
-            Entity::Update(dt);
-            return;
+            // If attacking, reduce speed (e.g., 50% speed while attacking)
+            moveSpeed *= 0.5f;
         }
 
-        // Normal pathfinding if not in aggro
         if (currentWaypoint < (int)waypoints.size()) {
             Vector2 target = waypoints[currentWaypoint];
             Vector2 dir = Vector2Normalize(Vector2Subtract(target, position));
-            position = Vector2Add(position, Vector2Scale(dir, speed * dt));
+            position = Vector2Add(position, Vector2Scale(dir, moveSpeed * dt));
             if (Vector2Distance(position, target) < 5.0f) currentWaypoint++;
             if (!components.empty()) {
                 auto tc = dynamic_cast<TransformComponent*>(components[0].get()); if (tc) tc->position = position;

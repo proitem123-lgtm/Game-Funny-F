@@ -565,4 +565,54 @@ $env:PATH = 'C:\mingw64\bin;' + $env:PATH
 
 ---
 
+---
+
+## Pointers & Memory Management (how this codebase uses C++ pointers)
+
+This project mixes modern smart pointers for ownership with occasional raw pointers for non-owning references. Below is a concise explanation of patterns used, how to reason about lifetimes, and recommended best-practices for working in this codebase.
+
+- Ownership vs non-ownership
+  - `std::unique_ptr<T>` — used for single ownership of heap objects. Example: `components` vector in `Entity` holds `std::unique_ptr<Component>` so each `Entity` exclusively owns its `Component`s and they are automatically deleted when the `Entity` is destroyed.
+  - `std::shared_ptr<T>` — used for shared ownership across systems. Example: champions on the `bench` and `board` are stored as `std::shared_ptr<Champion>` so multiple systems (shop, render loop, trait manager) can hold references safely.
+  - raw pointer `T*` — used as a non-owning observer/reference. Examples: `Entity* aggroTarget` in `Creep` points to a champion but does not own it. Raw pointers are also used in some Component APIs for convenience.
+
+- How lifetimes are tracked here
+  - If an object is stored in a `shared_ptr` container (like `board`), it will stay alive as long as at least one `shared_ptr` points to it.
+  - Non-owning raw pointers (`T*`) or references should only point to objects managed elsewhere (usually by `shared_ptr`). Before using a raw pointer you must verify the referred object is still alive (this code does a light check — e.g., clearing `aggroTarget` if the target isn't found on the board).
+  - `unique_ptr` frees memory automatically when the owning object is destroyed or when the `unique_ptr` is reset/moved.
+
+- Typical patterns in this codebase
+  - Entities own Components: `components` are stored as `std::vector<std::unique_ptr<Component>>`. Component lifetimes are tied to their owner `Entity`.
+  - Champions on bench/board: `std::vector<std::shared_ptr<Champion>> bench/board;` — champions survive as long as they're present on bench or board (or referenced elsewhere by `shared_ptr`).
+  - Non-owning links: `Creep` stores `Entity* aggroTarget` to avoid creating cyclic `shared_ptr` references. The code validates `aggroTarget` each frame and clears it when the referenced champion is no longer on the board.
+
+- Why use raw pointer for `aggroTarget` instead of `shared_ptr`?
+  - Using a `shared_ptr` for both creeps and champions could create ownership cycles or unnecessary reference count churn. `aggroTarget` is transient and should not extend the lifetime of a champion — a raw pointer is appropriate provided we validate it before use.
+
+- How to manage without dangling pointers
+  - Prefer `std::weak_ptr<T>` for non-owning references when both sides use `shared_ptr`. `weak_ptr` can be locked to produce a `shared_ptr` that is null if the object already expired.
+  - If you must use raw pointers (`T*`), ensure the owner (`shared_ptr`) clears or invalidates them immediately when removing the object. This code already validates `aggroTarget` at the start of each combat update loop.
+
+- How to know when an object is removed from memory
+  - For `unique_ptr`: when the owning `unique_ptr` is destroyed/reset/moved, destructor runs — there's no external notification; you must design code so other subsystems don't hold raw pointers to the object.
+  - For `shared_ptr`: the object is removed when the last `shared_ptr` reference count reaches zero. If you have `weak_ptr`s, `weak_ptr::expired()` returns true when the object is gone, and `weak_ptr::lock()` returns an empty `shared_ptr`.
+
+- Suggested refactor for safety
+  - Replace non-owning raw pointers which reference shared objects with `std::weak_ptr<T>`:
+    - Change `Entity* aggroTarget` to `std::weak_ptr<Entity> aggroTargetRef` and store a `shared_ptr` to the champion in the creep when you set aggro.
+    - When using the target, call `auto targetLocked = aggroTargetRef.lock(); if (targetLocked) { /* safe to use */ } else { ClearAggroTarget(); }`
+  - Use `weak_ptr` for observer relationships (status displays, UI overlays) that do not own the target.
+
+- Small checklist when adding code that references other objects:
+  1. Decide ownership. Should this pointer extend lifetime? If yes, use `shared_ptr`.
+  2. If you don't want to extend lifetime, use `weak_ptr` or raw pointer plus validation.
+  3. Avoid raw pointer storing across frames unless you also update/clear them on remove.
+  4. Prefer passing `shared_ptr<T>` by const reference to functions that need temporary ownership.
+
+---
+
+See `docs/PointersGuide.md` for an expanded tutorial and `examples/PointerExamples.cpp` for runnable examples that demonstrate lifetimes, `weak_ptr`, and basic observer patterns.
+
 End of Blueprint.
+
+$env:PATH = 'C:\mingw64\bin;' + $env:PATH; g++ -std=c++17 -O2 -Wall Main.cpp -I./include -L./lib -lraylib -lopengl32 -lgdi32 -lwinmm -static-libgcc -static-libstdc++ -o TftGame.exe 2>&1; $LASTEXITCODE

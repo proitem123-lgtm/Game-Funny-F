@@ -30,6 +30,7 @@ public:
         if (!components.empty()) {
             auto tc = dynamic_cast<TransformComponent*>(components[0].get()); if (tc) pos = tc->position;
         }
+        // Diana: moonlight burst - AoE around herself
         auto p = std::make_unique<Projectile>(pos, Vector2{0,0}, 0.0f, (int)(stats.magicPower * 2.5f), 180.0f);
         p->isMagicDamage = true;
         p->lifetime = 0.35f;
@@ -98,8 +99,8 @@ public:
     std::vector<std::unique_ptr<Projectile>> CastUltimateProjectiles() override {
         std::vector<std::unique_ptr<Projectile>> out;
         Vector2 pos = {0,0}; if (!components.empty()) { auto tc = dynamic_cast<TransformComponent*>(components[0].get()); if (tc) pos = tc->position; }
-        Vector2 vel = {900.0f, 0.0f};
-        auto p = std::make_unique<Projectile>(pos, vel, 6.0f, (int)(stats.magicPower * 3.0f), 240.0f);
+        // Lux: giant laser beam across the map — directed toward strongest enemy
+        auto p = std::make_unique<Projectile>(pos, Vector2{0,0}, 10.0f, (int)(stats.magicPower * 3.0f), 240.0f);
         p->isMagicDamage = true;
         p->lifetime = 0.6f;
         out.push_back(std::move(p));
@@ -124,6 +125,7 @@ public:
     std::vector<std::unique_ptr<Projectile>> CastUltimateProjectiles() override {
         std::vector<std::unique_ptr<Projectile>> out;
         Vector2 pos = {0,0}; if (!components.empty()) { auto tc = dynamic_cast<TransformComponent*>(components[0].get()); if (tc) pos = tc->position; }
+        // Annie: Tibbers summon — AoE stun + burn around champion
         auto p = std::make_unique<Projectile>(pos, Vector2{0,0}, 0.0f, (int)(stats.magicPower * 4.0f), 120.0f);
         p->isMagicDamage = true;
         p->lifetime = 0.45f;
@@ -149,8 +151,9 @@ public:
     std::vector<std::unique_ptr<Projectile>> CastUltimateProjectiles() override {
         std::vector<std::unique_ptr<Projectile>> out;
         Vector2 pos = {0,0}; if (!components.empty()) { auto tc = dynamic_cast<TransformComponent*>(components[0].get()); if (tc) pos = tc->position; }
-        auto p = std::make_unique<Projectile>(pos, Vector2{0,0}, 0.0f, (int)(stats.ad * 1.5f), 200.0f);
-        p->isMagicDamage = false;
+        // Sona: Crescendo — wide AoE stunning sound wave
+        auto p = std::make_unique<Projectile>(pos, Vector2{0,0}, 0.0f, (int)(stats.magicPower * 2.0f), 200.0f);
+        p->isMagicDamage = true;
         p->lifetime = 0.45f;
         out.push_back(std::move(p));
         stats.mana = 0;
@@ -169,6 +172,18 @@ public:
             e->stats.hp -= dmg; e->statusEffects.push_back({StatusEffectType::Stun, 1.5f, 1.0f}); if (e->stats.hp <= 0) e->isAlive = false;
         }
         stats.mana = 0;
+    }
+
+    std::vector<std::unique_ptr<Projectile>> CastUltimateProjectiles() override {
+        std::vector<std::unique_ptr<Projectile>> out;
+        Vector2 pos = {0,0}; if (!components.empty()) { auto tc = dynamic_cast<TransformComponent*>(components[0].get()); if (tc) pos = tc->position; }
+        // Morgana: Soul Shackles — chains + stun on all nearby enemies
+        auto p = std::make_unique<Projectile>(pos, Vector2{0,0}, 0.0f, (int)(stats.magicPower * 2.5f), 220.0f);
+        p->isMagicDamage = true;
+        p->lifetime = 0.4f;
+        out.push_back(std::move(p));
+        stats.mana = 0;
+        return out;
     }
 };
 

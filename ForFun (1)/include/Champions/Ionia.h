@@ -27,6 +27,7 @@ public:
     std::vector<std::unique_ptr<Projectile>> CastUltimateProjectiles() override {
         std::vector<std::unique_ptr<Projectile>> out;
         Vector2 pos = {0,0}; if (!components.empty()) { auto tc = dynamic_cast<TransformComponent*>(components[0].get()); if (tc) pos = tc->position; }
+        // Irelia: Vanguard's Edge — fires a wave of blades in a cone
         auto p = std::make_unique<Projectile>(pos, Vector2{0,0}, 0.0f, (int)(stats.ad * 1.5f), 200.0f);
         p->isMagicDamage = false;
         p->lifetime = 0.35f;
@@ -47,6 +48,18 @@ public:
             e->stats.hp -= dmg; if (e->stats.hp <= 0) e->isAlive = false;
         }
         stats.mana = 0;
+    }
+
+    std::vector<std::unique_ptr<Projectile>> CastUltimateProjectiles() override {
+        std::vector<std::unique_ptr<Projectile>> out;
+        Vector2 pos = {0,0}; if (!components.empty()) { auto tc = dynamic_cast<TransformComponent*>(components[0].get()); if (tc) pos = tc->position; }
+        // Katarina: Death Lotus — spins, throwing daggers to all nearby enemies (AoE)
+        auto p = std::make_unique<Projectile>(pos, Vector2{0,0}, 0.0f, (int)(stats.magicPower * 3.0f), 180.0f);
+        p->isMagicDamage = true;
+        p->lifetime = 0.4f;
+        out.push_back(std::move(p));
+        stats.mana = 0;
+        return out;
     }
 };
 

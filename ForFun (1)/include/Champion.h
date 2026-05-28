@@ -22,6 +22,9 @@ public:
     Texture2D icon = {0};
     std::string iconPath;
     Entity* target = nullptr;
+    // Flag used by creep proximity damage system: a creep that has hit this champion 
+    // sets this to true so it doesn't double-hit. Reset on combat start.
+    bool hitByCreep = false;
 
     Champion(std::string n, Stats s, int c, std::vector<Trait> t, std::string iconPath)
         : stats(s), cost(c), traits(t), iconPath(iconPath) {

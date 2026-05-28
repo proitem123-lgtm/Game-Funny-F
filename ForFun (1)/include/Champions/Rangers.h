@@ -9,25 +9,8 @@ class Ashe : public Champion {
 public:
     Ashe() : Champion("Ashe", {500.0f, 500.0f, 50.0f, 0.0f, 5.0f, 1, 100, 0.8f, 0, 40.0f, 40.0f}, 1, {Trait::RANGER}, "assets/Ashe.png") {}
 
+    // Legacy cast (immediate effect)
     void CastUltimate(std::vector<std::shared_ptr<Creep>> &enemies) override {
-        std::vector<std::shared_ptr<Creep>> affectedEnemies;
-        for (auto& enemy : enemies) {
-            auto ePos = enemy->position;
-            auto cPos = dynamic_cast<TransformComponent*>(this->components[0].get())->position;
-            Vector2 dir = Vector2Normalize(Vector2Subtract(ePos, cPos));
-            float angle = atan2f(dir.y, dir.x);
-            if (fabsf(angle) < 0.1f && Vector2Distance(cPos, ePos) < 300.0f) {
-                affectedEnemies.push_back(enemy);
-            }
-        }
-        for (auto& enemy : affectedEnemies) {
-            int damage = (int)(this->stats.ad  * 1.5f * (100.0f / (100.0f + enemy->stats.physicalResist))) + (int)(this->stats.magicPower * (100.0f / (100.0f + enemy->stats.magicResist)));
-            enemy->stats.hp -= damage; 
-            enemy->statusEffects.push_back({StatusEffectType::Stun, 2.0f, 1.0f});
-            if (enemy->stats.hp <= 0) {
-                enemy->isAlive = false;
-            }
-        }
         stats.mana = 0;
     }
 
@@ -38,11 +21,12 @@ public:
             auto tc = dynamic_cast<TransformComponent*>(components[0].get());
             if (tc) pos = tc->position;
         }
-        Vector2 vel = {600.0f, 0.0f};
-        auto p = std::make_unique<Projectile>(pos, vel, 8.0f, (int)stats.ad * 2, 30.0f);
+        // Ashe fires a giant arrow that travels across the board — direction will be set by GameEngine toward nearest enemy
+        auto p = std::make_unique<Projectile>(pos, Vector2{0,0}, 14.0f, (int)(stats.ad * 3), 120.0f);
         p->isMagicDamage = false;
         p->applyFreeze = true;
         p->freezeDuration = 2.0f;
+        p->lifetime = 2.0f; // lives long enough to cross the board
         out.push_back(std::move(p));
         stats.mana = 0;
         return out;
@@ -79,8 +63,10 @@ public:
             auto tc = dynamic_cast<TransformComponent*>(components[0].get());
             if (tc) pos = tc->position;
         }
+        // Caitlyn: long-range precision shot — velocity will be aimed at strongest enemy by GameEngine
         auto p = std::make_unique<Projectile>(pos, Vector2{0,0}, 6.0f, (int)(stats.ad * 4.5f), 0.0f);
         p->isMagicDamage = false;
+        p->lifetime = 1.5f;
         out.push_back(std::move(p));
         stats.mana = 0;
         return out;
@@ -107,7 +93,8 @@ public:
     std::vector<std::unique_ptr<Projectile>> CastUltimateProjectiles() override {
         std::vector<std::unique_ptr<Projectile>> out;
         Vector2 pos = {0,0}; if (!components.empty()) { auto tc = dynamic_cast<TransformComponent*>(components[0].get()); if (tc) pos = tc->position; }
-        auto p = std::make_unique<Projectile>(pos, Vector2{0,0}, 6.0f, (int)(stats.ad * 3.0f), 0.0f);
+        // Jinx: fires a rocket at the strongest enemy — will be aimed by GameEngine
+        auto p = std::make_unique<Projectile>(pos, Vector2{0,0}, 8.0f, (int)(stats.ad * 3.0f), 120.0f);
         p->isMagicDamage = false;
         p->lifetime = 1.5f;
         out.push_back(std::move(p));
@@ -138,7 +125,8 @@ public:
     std::vector<std::unique_ptr<Projectile>> CastUltimateProjectiles() override {
         std::vector<std::unique_ptr<Projectile>> out;
         Vector2 pos = {0,0}; if (!components.empty()) { auto tc = dynamic_cast<TransformComponent*>(components[0].get()); if (tc) pos = tc->position; }
-        auto p = std::make_unique<Projectile>(pos, Vector2{0,0}, 0.0f, (int)(stats.ad * 2.0f), 160.0f);
+        // Vayne: Condemn — deals true damage to nearest enemy as AoE silver bolts
+        auto p = std::make_unique<Projectile>(pos, Vector2{0,0}, 0.0f, (int)(stats.ad * 2.5f), 160.0f);
         p->isMagicDamage = false;
         p->lifetime = 0.4f;
         out.push_back(std::move(p));
@@ -152,11 +140,24 @@ public:
     Ezreal() : Champion("Ezreal", {500.0f,500.0f,60.0f,35.0f,3.5f,0,100,0.85f,0,15.0f,25.0f}, 2, {Trait::RANGER}, "assets/Ezreal.png"){}
     
     void CastUltimate(std::vector<std::shared_ptr<Creep>> &enemies) override {
+        // Legacy: still works for compatibility — hit all enemies
         for (auto &e : enemies) if (e->isAlive) {
             int dmg = (int)(this->stats.magicPower * 2.2f * (100.0f / (100.0f + e->stats.magicResist)));
             e->stats.hp -= dmg; if (e->stats.hp <= 0) e->isAlive = false;
         }
         stats.mana = 0;
+    }
+
+    std::vector<std::unique_ptr<Projectile>> CastUltimateProjectiles() override {
+        std::vector<std::unique_ptr<Projectile>> out;
+        Vector2 pos = {0,0}; if (!components.empty()) { auto tc = dynamic_cast<TransformComponent*>(components[0].get()); if (tc) pos = tc->position; }
+        // Ezreal: fires a seeking energy bolt toward the strongest enemy — will be aimed by GameEngine
+        auto p = std::make_unique<Projectile>(pos, Vector2{0,0}, 8.0f, (int)(stats.magicPower * 4.0f), 0.0f);
+        p->isMagicDamage = true;
+        p->lifetime = 1.5f;
+        out.push_back(std::move(p));
+        stats.mana = 0;
+        return out;
     }
 };
 
@@ -176,6 +177,18 @@ public:
             if (++applied >= 3) break;
         }
         stats.mana = 0;
+    }
+
+    std::vector<std::unique_ptr<Projectile>> CastUltimateProjectiles() override {
+        std::vector<std::unique_ptr<Projectile>> out;
+        Vector2 pos = {0,0}; if (!components.empty()) { auto tc = dynamic_cast<TransformComponent*>(components[0].get()); if (tc) pos = tc->position; }
+        // Draven: throws spinning axes toward the nearest enemy — will be aimed by GameEngine
+        auto p = std::make_unique<Projectile>(pos, Vector2{0,0}, 10.0f, (int)(stats.ad * 2.5f), 120.0f);
+        p->isMagicDamage = false;
+        p->lifetime = 1.2f;
+        out.push_back(std::move(p));
+        stats.mana = 0;
+        return out;
     }
 };
 

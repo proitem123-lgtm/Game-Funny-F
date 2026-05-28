@@ -21,6 +21,7 @@ public:
     std::vector<std::unique_ptr<Projectile>> CastUltimateProjectiles() override {
         std::vector<std::unique_ptr<Projectile>> out;
         Vector2 pos = {0,0}; if (!components.empty()) { auto tc = dynamic_cast<TransformComponent*>(components[0].get()); if (tc) pos = tc->position; }
+        // Leona: Solar Flare — AoE stun + damage around herself
         auto p = std::make_unique<Projectile>(pos, Vector2{0,0}, 0.0f, (int)(stats.ad * 2.5f), 80.0f);
         p->isMagicDamage = false;
         p->lifetime = 2.0f;
@@ -41,6 +42,18 @@ public:
             e->stats.hp -= dmg; e->statusEffects.push_back({StatusEffectType::Stun, 1.2f, 1.0f}); if (e->stats.hp <= 0) e->isAlive = false;
         }
         stats.mana = 0;
+    }
+
+    std::vector<std::unique_ptr<Projectile>> CastUltimateProjectiles() override {
+        std::vector<std::unique_ptr<Projectile>> out;
+        Vector2 pos = {0,0}; if (!components.empty()) { auto tc = dynamic_cast<TransformComponent*>(components[0].get()); if (tc) pos = tc->position; }
+        // Thresh: The Box — AoE slow/damage zone around himself (will be aimed at strongest enemy area by GameEngine)
+        auto p = std::make_unique<Projectile>(pos, Vector2{0,0}, 0.0f, (int)(stats.ad * 2.5f), 200.0f);
+        p->isMagicDamage = false;
+        p->lifetime = 0.5f;
+        out.push_back(std::move(p));
+        stats.mana = 0;
+        return out;
     }
 };
 

@@ -16,7 +16,12 @@ const int GRID_WIDTH = 12;
 const int GRID_HEIGHT = 6;
 
 enum class GamePhase { PREPARATION_PHASE, COMBAT_PHASE };
-enum class Trait { IONIA, TANK, MAGE ,RANGER, WARRIOR };
+enum class Trait { 
+    IONIA, TANK, MAGE, RANGER, WARRIOR,  // existing
+    ASSASSIN, BRUISER, SORCERER, MYSTIC, DIVINE, // new classes
+    SHADOW, FORTUNE, REBEL, INVOKER, SHAPESHIFTER, // new origins
+    BEAST, DRAGON, FAE, DARKSTAR, TECH  // more variety
+};
 enum class CreepType { NORMAL, BOSS };
 
 // Chỉ số tách riêng

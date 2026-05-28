@@ -1,10 +1,6 @@
 #include "Entity.h"
 #include "Champion.h"
-#include "Champions/Rangers.h"
-#include "Champions/Warriors.h"
-#include "Champions/Mages.h"
-#include "Champions/Tanks.h"
-#include "Champions/Ionia.h"
+#include "Champions/AllChampions.h"
 #include "TftGame.h"
 #include <unordered_map>
 #include <functional>
@@ -163,27 +159,52 @@ public:
         SetTargetFPS(60);
         // Seed RNG so initial shop isn't identical each run
         srand((unsigned)time(nullptr));
-    // Register champion factory lambdas so new champions can be added without editing the instantiation code
+    // Register ALL 40 champion factory lambdas
+    // 1-COST
     champFactory.emplace("Ashe", []() -> Champion* { return new Ashe(); });
     champFactory.emplace("Garen", []() -> Champion* { return new Garen(); });
-    champFactory.emplace("Irelia", []() -> Champion* { return new Irelia(); });
-    champFactory.emplace("Caitlyn", []() -> Champion* { return new Caitlyn(); });
-    champFactory.emplace("Sett", []() -> Champion* { return new Sett(); });
-    champFactory.emplace("Diana", []() -> Champion* { return new Diana(); });
     champFactory.emplace("Annie", []() -> Champion* { return new Annie(); });
+    champFactory.emplace("Nidalee", []() -> Champion* { return new Nidalee(); });
+    champFactory.emplace("Olaf", []() -> Champion* { return new Olaf(); });
+    champFactory.emplace("Warwick", []() -> Champion* { return new Warwick(); });
+    champFactory.emplace("Maokai", []() -> Champion* { return new Maokai(); });
+    champFactory.emplace("Kassadin", []() -> Champion* { return new Kassadin(); });
+    champFactory.emplace("TwistedFate", []() -> Champion* { return new TwistedFate(); });
+    champFactory.emplace("Vi", []() -> Champion* { return new Vi(); });
+    champFactory.emplace("Tristana", []() -> Champion* { return new Tristana(); });
+    champFactory.emplace("Ziggs", []() -> Champion* { return new Ziggs(); });
+    // 2-COST
+    champFactory.emplace("Caitlyn", []() -> Champion* { return new Caitlyn(); });
+    champFactory.emplace("Irelia", []() -> Champion* { return new Irelia(); });
     champFactory.emplace("Lux", []() -> Champion* { return new Lux(); });
     champFactory.emplace("Leona", []() -> Champion* { return new Leona(); });
-    champFactory.emplace("Jinx", []() -> Champion* { return new Jinx(); });
     champFactory.emplace("Vayne", []() -> Champion* { return new Vayne(); });
-    champFactory.emplace("Zed", []() -> Champion* { return new Zed(); });
-    champFactory.emplace("Yasuo", []() -> Champion* { return new Yasuo(); });
+    champFactory.emplace("Ezreal", []() -> Champion* { return new Ezreal(); });
     champFactory.emplace("Sona", []() -> Champion* { return new Sona(); });
+    champFactory.emplace("KhaZix", []() -> Champion* { return new KhaZix(); });
+    champFactory.emplace("Gangplank", []() -> Champion* { return new Gangplank(); });
+    champFactory.emplace("Shyvana", []() -> Champion* { return new Shyvana(); });
+    // 3-COST
+    champFactory.emplace("Sett", []() -> Champion* { return new Sett(); });
+    champFactory.emplace("Diana", []() -> Champion* { return new Diana(); });
+    champFactory.emplace("Jinx", []() -> Champion* { return new Jinx(); });
     champFactory.emplace("Morgana", []() -> Champion* { return new Morgana(); });
     champFactory.emplace("Riven", []() -> Champion* { return new Riven(); });
     champFactory.emplace("Katarina", []() -> Champion* { return new Katarina(); });
-    champFactory.emplace("Ezreal", []() -> Champion* { return new Ezreal(); });
-    champFactory.emplace("Thresh", []() -> Champion* { return new Thresh(); });
+    champFactory.emplace("Nocturne", []() -> Champion* { return new Nocturne(); });
+    champFactory.emplace("Veigar", []() -> Champion* { return new Veigar(); });
+    // 4-COST
+    champFactory.emplace("Zed", []() -> Champion* { return new Zed(); });
+    champFactory.emplace("Yasuo", []() -> Champion* { return new Yasuo(); });
     champFactory.emplace("Draven", []() -> Champion* { return new Draven(); });
+    champFactory.emplace("Thresh", []() -> Champion* { return new Thresh(); });
+    champFactory.emplace("Ahri", []() -> Champion* { return new Ahri(); });
+    champFactory.emplace("Jax", []() -> Champion* { return new Jax(); });
+    // 5-COST
+    champFactory.emplace("AurelionSol", []() -> Champion* { return new AurelionSol(); });
+    champFactory.emplace("Kayle", []() -> Champion* { return new Kayle(); });
+    champFactory.emplace("Lillia", []() -> Champion* { return new Lillia(); });
+    champFactory.emplace("Samira", []() -> Champion* { return new Samira(); });
         // Load prototype champion icons after window is ready
         for (auto &item : shop.pool) {
             if (item.champion) item.champion->LoadIcon();
@@ -344,6 +365,10 @@ public:
                 enemies.clear();
                 creepsSpawned = 0;
                 spawnTimer = 0.0f;
+                // Reset hitByCreep flag on all board champions for the new combat round
+                for (auto& champ : board) {
+                    champ->hitByCreep = false;
+                }
                 return;
             }
 
@@ -468,16 +493,64 @@ public:
     }
 
     // Helper: Check for champions near creep (for aggro detection)
+    // Priority order: 1) TANK 2) WARRIOR/BRUISER with highest HP% 3) nearest
     Champion* FindNearestChampionToCreep(Creep* creep, float maxDist) {
         if (!creep) return nullptr;
-        Champion* nearest = nullptr;
-        float bestDist = maxDist;
         
+        // First pass: look for TANK champions within range
+        Champion* tankTarget = nullptr;
+        float tankDist = maxDist;
         for (auto& champ : board) {
             if (!champ || !champ->isAlive || champ->components.empty()) continue;
             auto tc = dynamic_cast<TransformComponent*>(champ->components[0].get());
             if (!tc) continue;
-            
+            float d = Vector2Distance(creep->position, tc->position);
+            if (d < maxDist) {
+                bool isTank = false;
+                for (auto t : champ->traits) {
+                    if (t == Trait::TANK) { isTank = true; break; }
+                }
+                if (isTank && d < tankDist) {
+                    tankDist = d;
+                    tankTarget = champ.get();
+                }
+            }
+        }
+        if (tankTarget) return tankTarget;
+        
+        // Second pass: look for WARRIOR or BRUISER - attack highest HP% among them
+        Champion* toughTarget = nullptr;
+        float highestHpPct = -1.0f;
+        float toughDist = maxDist;
+        for (auto& champ : board) {
+            if (!champ || !champ->isAlive || champ->components.empty()) continue;
+            auto tc = dynamic_cast<TransformComponent*>(champ->components[0].get());
+            if (!tc) continue;
+            float d = Vector2Distance(creep->position, tc->position);
+            if (d < maxDist) {
+                bool isTough = false;
+                for (auto t : champ->traits) {
+                    if (t == Trait::WARRIOR || t == Trait::BRUISER) { isTough = true; break; }
+                }
+                if (isTough) {
+                    float hpPct = (champ->stats.maxHp > 0) ? champ->stats.hp / champ->stats.maxHp : 0.0f;
+                    if (hpPct > highestHpPct || (hpPct == highestHpPct && d < toughDist)) {
+                        highestHpPct = hpPct;
+                        toughDist = d;
+                        toughTarget = champ.get();
+                    }
+                }
+            }
+        }
+        if (toughTarget) return toughTarget;
+        
+        // Third pass: nearest champion (standard behavior)
+        Champion* nearest = nullptr;
+        float bestDist = maxDist;
+        for (auto& champ : board) {
+            if (!champ || !champ->isAlive || champ->components.empty()) continue;
+            auto tc = dynamic_cast<TransformComponent*>(champ->components[0].get());
+            if (!tc) continue;
             float d = Vector2Distance(creep->position, tc->position);
             if (d < bestDist) {
                 bestDist = d;
@@ -485,6 +558,35 @@ public:
             }
         }
         return nearest;
+    }
+
+    // Helper: Get a unique color for a champion's ultimate projectile
+    Color GetChampionProjectileColor(const std::string &champName) {
+        static std::unordered_map<std::string, Color> colorMap = {
+            {"Ashe",      {100, 180, 255, 255}},  // Ice blue
+            {"Caitlyn",   {150, 210, 130, 255}},  // Rifle green
+            {"Jinx",      {255, 50,  50,  255}},   // Rocket red
+            {"Vayne",     {200, 180, 255, 255}},   // Silver
+            {"Ezreal",    {50,  200, 255, 255}},   // Arcane blue
+            {"Draven",    {255, 200, 50,  255}},   // Spinning gold
+            {"Garen",     {100, 200, 100, 255}},   // Demacian green
+            {"Sett",      {255, 150, 50,  255}},   // Boss orange
+            {"Zed",       {200, 50,  200, 255}},   // Shadow purple
+            {"Yasuo",     {100, 200, 200, 255}},   // Wind teal
+            {"Riven",     {50,  150, 50,  255}},   // Sword green
+            {"Diana",     {150, 100, 255, 255}},   // Moonlight purple
+            {"Lux",       {255, 255, 100, 255}},   // Laser gold
+            {"Annie",     {255, 100, 0,   255}},   // Fire orange
+            {"Sona",      {255, 100, 200, 255}},   // Ethereal pink
+            {"Morgana",   {150, 50,  200, 255}},   // Dark purple
+            {"Leona",     {255, 200, 50,  255}},   // Solar gold
+            {"Thresh",    {50,  200, 50,  255}},   // Chain green
+            {"Irelia",    {50,  150, 255, 255}},   // Blade blue
+            {"Katarina",  {255, 50,  100, 255}},   // Dagger red
+        };
+        auto it = colorMap.find(champName);
+        if (it != colorMap.end()) return it->second;
+        return {255, 100, 100, 255}; // default reddish
     }
 
     void UpdateCombat(float dt) {
@@ -579,31 +681,70 @@ public:
             }
         }
 
+        // Creep Aggro: detect nearby champions and attack them
+        for (auto& creep : enemies) {
+            if (!creep->isAlive) continue;
+            // Dynamic scaling: attack speed = 0.5 + 0.1 * waveNumber, damage = 5 + 2 * waveNumber
+            creep->aggroAttackSpeed = 0.5f + 0.1f * (float)waveNumber;
+            creep->aggroDamage = 5 + 2 * waveNumber;
+            // If no aggro target, find nearest champion
+            if (!creep->aggroTarget) {
+                Champion* nearest = FindNearestChampionToCreep(creep.get(), creep->aggroDetectionRadius);
+                if (nearest) {
+                    creep->SetAggroTarget(nearest);
+                }
+            }
+            // If has aggro target, fire projectiles at it
+            if (creep->aggroTarget) {
+                auto creepProj = creep->Attack(dt);
+                for (auto &p : creepProj) {
+                    p->hitsChampions = true;
+                    p->projectileColor = {200, 50, 50, 255}; // dark red for enemy projectiles
+                    projectiles.push_back(std::move(p));
+                }
+            }
+        }
+
         // Update creeps
         for (auto& e : enemies) {
             e->Update(dt);
         }
 
-        // Creep Aggro Detection: check for champions in frontline zone or nearby
+        // Creep Proximity Damage: when a creep walks close to a champion,
+        // it deals 25% of the champion's max HP as one-time damage, then keeps moving
         for (auto& creep : enemies) {
             if (!creep->isAlive) continue;
             
-            // If creep already has a target and it's still alive, maintain aggro
-            if (creep->aggroTarget && creep->aggroTarget->isAlive) {
-                // Keep aggro
-                continue;
-            }
-            
-            // Otherwise, look for a new target
-            creep->ClearAggroTarget();
-            
-            // Search for champions within detection radius
-            Champion* aggroChamp = FindNearestChampionToCreep(creep.get(), creep->aggroDetectionRadius);
-            
-            if (aggroChamp) {
-                // Found a champion in detection range
-                creep->SetAggroTarget(aggroChamp);
-                // Creep will stop moving and attack (handled in Creep::Update)
+            for (auto& champ : board) {
+                if (!champ || !champ->isAlive) continue;
+                if (champ->components.empty()) continue;
+                auto tc = dynamic_cast<TransformComponent*>(champ->components[0].get());
+                if (!tc) continue;
+                
+                float dist = Vector2Distance(creep->position, tc->position);
+                // Use aggroDetectionRadius as the proximity threshold (150 pixels)
+                if (dist <= creep->aggroDetectionRadius) {
+                    // Only hit each champion once per combat encounter
+                    if (!champ->hitByCreep) {
+                        champ->hitByCreep = true;
+                        
+                        // Base damage on champion's AD, capped at 25% max HP or 10x AD (whichever is smaller)
+                        float damage = champ->stats.ad;
+                        float maxHpCap = champ->stats.maxHp * 0.25f;
+                        float adCap = champ->stats.ad * 10.0f;
+                        damage = fminf(damage, fminf(maxHpCap, adCap));
+                        float before = champ->stats.hp;
+                        champ->stats.hp -= damage;
+                        int delta = (int)fmaxf(0.0f, before - champ->stats.hp);
+                        if (delta > 0) {
+                            damagePopups.emplace_back(tc->position, delta, false);
+                        }
+                        if (champ->stats.hp <= 0) {
+                            champ->isAlive = false;
+                        }
+                    }
+                    break; // one hit per creep per frame
+                }
             }
         }
 
@@ -648,6 +789,8 @@ public:
                         auto tc = dynamic_cast<TransformComponent*>(champ->components[0].get());
                         if (tc && (p->position.x == 0.0f && p->position.y == 0.0f)) p->position = tc->position;
                     }
+                    // Set champion-unique color on the ultimate projectile
+                    p->projectileColor = GetChampionProjectileColor(champ->name);
                     // behavior by AoE or single-target: if velocity is zero and areaRadius == 0 then aim at strongest creep
                     if (p->velocity.x == 0 && p->velocity.y == 0) {
                         if (!enemies.empty()) {
@@ -663,6 +806,9 @@ public:
                         }
                         // AoE projectiles keep zero velocity so the game applies AoE while lifetime expires
                     }
+                        if (p->areaRadius > 0.0f) {
+                            p->lifetime = 0.45f; // give brief lifetime for AoE blast visual
+                        }
                         std::cout << "Spawned ultimate projectile from " << champ->name << "\n";
                         projectiles.push_back(std::move(p));
                 }
@@ -685,7 +831,33 @@ public:
         std::vector<int> projToRemove;
         for (size_t pi = 0; pi < projectiles.size(); ++pi) {
             auto &p = projectiles[pi];
-            // check lifetime expiry
+            
+            // === HANDLE CREEP PROJECTILES THAT HIT CHAMPIONS ===
+            if (p->hitsChampions) {
+                if (p->lifetime <= 0.0f) {
+                    projToRemove.push_back((int)pi);
+                    continue;
+                }
+                for (auto &champ : board) {
+                    if (!champ || !champ->isAlive || champ->components.empty()) continue;
+                    auto tc = dynamic_cast<TransformComponent*>(champ->components[0].get());
+                    if (!tc) continue;
+                    Vector2 champRenderPos = tc->position; // local coords
+                    float d = Vector2Distance(champRenderPos, p->position);
+                    if (d <= p->radius + 12.0f) {
+                        float before = champ->stats.hp;
+                        champ->stats.hp -= p->damage;
+                        int delta = (int)fmaxf(0.0f, before - champ->stats.hp);
+                        if (delta > 0) damagePopups.emplace_back(champRenderPos, delta, false);
+                        if (champ->stats.hp <= 0) champ->isAlive = false;
+                        projToRemove.push_back((int)pi);
+                        break;
+                    }
+                }
+                continue; // skip enemy collision for creep projectiles
+            }
+
+            // check lifetime expiry (champion projectiles hitting creeps)
             if (p->lifetime <= 0.0f) {
                 // apply AoE damage if any
                 if (p->areaRadius > 0.0f) {
@@ -770,6 +942,8 @@ public:
             // Award interest: +1 gold per 10 gold on hand, capped at +5
             lastInterestAwarded = std::min(5, shop.gold / 10);
             if (lastInterestAwarded > 0) shop.gold += lastInterestAwarded;
+            // Free auto-reroll the shop after wave ends
+            shop.Reroll(currentShop, playerLevel);
             // reset spawn counters for next combat
             creepsSpawned = 0;
             spawnTimer = 0.0f;
@@ -816,6 +990,14 @@ public:
                     DrawText("No Icon", itemRect.x + 10, itemRect.y + itemRect.height / 2 - 10, 14, WHITE);
                 }
             }
+            // Draw gold cost badge on shop item
+            std::string costText = TextFormat("%ig", currentShop[i].cost);
+            Color costColor = (currentShop[i].cost == 1) ? GRAY : 
+                              (currentShop[i].cost == 2) ? GREEN : 
+                              (currentShop[i].cost == 3) ? BLUE : 
+                              (currentShop[i].cost == 4) ? PURPLE : GOLD;
+            DrawRectangle(itemRect.x + 5, itemRect.y + 5, 35, 25, Fade(BLACK, 0.7f));
+            DrawText(costText.c_str(), itemRect.x + 8, itemRect.y + 8, 16, costColor);
             DrawText(currentShop[i].name.c_str(), itemRect.x, itemRect.y + itemRect.height - 18, 14, WHITE);
         }
 
@@ -841,11 +1023,7 @@ public:
             DrawText("Ready", 1070, shopStartY + 80, 20, BLACK);
         }
         
-        // Hiển thị Vàng tại khu vực shop
-        DrawText(TextFormat("Gold: %i", shop.gold), 20, 650, 20, YELLOW);
-        if (lastInterestAwarded > 0) DrawText(TextFormat("(+%i interest)", lastInterestAwarded), 110, 650, 16, SKYBLUE);
-    DrawText(TextFormat("HP: %i", playerHP), 20, 680, 20, RED);
-    DrawText(TextFormat("Level: %i  XP: %i/%i", playerLevel, playerXP, xpToNextLevel), 200, 650, 18, WHITE);
+        // Giá vàng/HP/Level được vẽ ở góc phải màn hình trong Draw() để tránh overlap
     }
     void DrawBench() {
         // Vẽ nền cho khu vực Bench (ngay trên Shop)
@@ -889,6 +1067,78 @@ public:
                 DrawCircleV(tc->position, 28, GREEN);
             }
             DrawText(bench[i]->name.c_str(), tc->position.x - 25, tc->position.y + 55, 14, WHITE);
+        }
+    }
+
+    // Draw active trait synergies panel between board and bench
+    void DrawSynergyUI() {
+        // Count traits only on board (fighting champions), not bench
+        std::map<Trait, int> counts;
+        for (auto &c : board) {
+            for (auto t : c->traits) counts[t]++;
+        }
+        if (counts.empty()) return;
+
+        // Define trait display info
+        struct TraitInfo {
+            std::string displayName;
+            std::string thresholds;
+            std::string bonus;
+            Color color;
+        };
+        std::map<Trait, TraitInfo> traitInfo = {
+            {Trait::IONIA,      {"IONIA",     "3/5",  "+50% AD/AP",       {200, 100, 255, 255}}},
+            {Trait::WARRIOR,    {"WARRIOR",   "3/5",  "+40% AD",          {255, 100, 50,  255}}},
+            {Trait::MAGE,       {"MAGE",      "3/5",  "+50% AP",          {50,  150, 255, 255}}},
+            {Trait::RANGER,     {"RANGER",    "2/4",  "+30% AS",          {50,  255, 100, 255}}},
+            {Trait::TANK,       {"TANK",      "2/4",  "+30% HP",          {100, 200, 100, 255}}},
+            {Trait::ASSASSIN,   {"ASSASSIN",  "2/4",  "+40% AD",          {200, 50,  200, 255}}},
+            {Trait::BRUISER,    {"BRUISER",   "2/4",  "+600 HP",          {150, 100, 50,  255}}},
+            {Trait::SORCERER,   {"SORCERER",  "2/4",  "+50% AP",          {100, 50,  200, 255}}},
+            {Trait::DIVINE,     {"DIVINE",    "2/4",  "+20% all stats",   {255, 215, 0,   255}}},
+            {Trait::DARKSTAR,   {"DARKSTAR",  "2/4",  "+30% AD/AP",       {50,  50,  150, 255}}},
+            {Trait::SHADOW,     {"SHADOW",    "2/4",  "+DMG",             {100, 0,   100, 255}}},
+            {Trait::FORTUNE,    {"FORTUNE",   "3",    "+gold",            {255, 200, 50,  255}}},
+            {Trait::INVOKER,    {"INVOKER",   "2/4",  "+mana",            {180, 180, 255, 255}}},
+            {Trait::SHAPESHIFTER,{"SHIFTER",  "2/4",  "+HP",              {50,  200, 100, 255}}},
+            {Trait::MYSTIC,     {"MYSTIC",    "2/4",  "+MR",              {50,  100, 200, 255}}},
+            {Trait::BEAST,      {"BEAST",     "2/4",  "+DMG",             {150, 100, 50,  255}}},
+            {Trait::DRAGON,     {"DRAGON",    "2/4",  "+HP",              {200, 50,  50,  255}}},
+            {Trait::FAE,        {"FAE",       "2/4",  "+AP",              {255, 150, 200, 255}}},
+            {Trait::REBEL,      {"REBEL",     "2/4",  "+AD",              {200, 50,  50,  255}}},
+            {Trait::TECH,       {"TECH",      "2/4",  "+DMG",             {100, 200, 200, 255}}},
+        };
+
+        // Position on the right side, between bench and shop (y between bench end and shop start)
+        int panelX = 1150;
+        int panelY = 150;  // below bench area (benchStartY + benchSlotSize = 50+100 = 150)
+        int panelW = 120;
+        int yOffset = 0;
+        int lineCount = 0;
+        for (auto &pair : counts) {
+            auto it = traitInfo.find(pair.first);
+            if (it != traitInfo.end()) lineCount++;
+        }
+
+        DrawRectangle(panelX - 5, panelY - 5, panelW, lineCount * 20 + 25, Fade(BLACK, 0.6f));
+        DrawText("TRAITS", panelX, panelY, 13, GOLD);
+        yOffset += 18;
+
+        for (auto &pair : counts) {
+            Trait t = pair.first;
+            int cnt = pair.second;
+            auto it = traitInfo.find(t);
+            if (it == traitInfo.end()) continue;
+            
+            // Check if threshold met for first tier
+            std::string thresholdStr = it->second.thresholds;
+            int firstThreshold = thresholdStr[0] - '0';
+            bool active = (cnt >= firstThreshold);
+            
+            Color textColor = active ? it->second.color : Fade(GRAY, 0.4f);
+            std::string label = it->second.displayName + " " + std::to_string(cnt) + "/" + thresholdStr;
+            DrawText(label.c_str(), panelX, panelY + yOffset, 11, textColor);
+            yOffset += 16;
         }
     }
 
@@ -983,6 +1233,14 @@ public:
             } else {
                 DrawCircleV(renderPos, 24, BLUE);
             }
+            // Draw HP bar and value above champion
+            int hpBarWidth = 40;
+            int hpBarHeight = 6;
+            float hpFrac = (c->stats.maxHp > 0) ? (c->stats.hp / c->stats.maxHp) : 0.0f;
+            Color hpColor = (hpFrac > 0.5f) ? GREEN : (hpFrac > 0.2f ? YELLOW : RED);
+            DrawRectangle(renderPos.x - hpBarWidth/2, renderPos.y - 32, hpBarWidth, hpBarHeight, Fade(DARKGRAY, 0.7f));
+            DrawRectangle(renderPos.x - hpBarWidth/2, renderPos.y - 32, (int)(hpBarWidth * hpFrac), hpBarHeight, hpColor);
+            DrawText(TextFormat("%i/%i", (int)c->stats.hp, (int)c->stats.maxHp), renderPos.x - 18, renderPos.y - 44, 10, WHITE);
             DrawText(c->name.c_str(), renderPos.x - 18, renderPos.y + 30, 12, WHITE);
             DrawRectangle(renderPos.x - 20, renderPos.y + 35, (c->stats.mana / 100.0f) * 40, 5, BLUE);
             // Draw star indicators above the champion
@@ -1050,28 +1308,29 @@ public:
             Vector2 renderPos = {startX + p->position.x, startY + p->position.y};
             // Draw a short trail in the projectile's movement direction
             Vector2 trailEnd = {renderPos.x - p->velocity.x * 0.03f, renderPos.y - p->velocity.y * 0.03f};
-            DrawLineEx(trailEnd, renderPos, fmaxf(1.0f, p->radius * 0.6f), ORANGE);
+            Color trailColor = p->isMagicDamage ? SKYBLUE : ORANGE;
+            DrawLineEx(trailEnd, renderPos, fmaxf(1.0f, p->radius * 0.6f), trailColor);
             if (p->isSlash && slashTexture.id != 0) {
                 float iw = (float)slashTexture.width;
                 float ih = (float)slashTexture.height;
-                // emphasize slash: scale up and add glow based on remaining lifetime
-                float lifeFrac = fmaxf(0.0f, p->lifetime / 0.2f); // assume slashes ~0.12s, normalize by 0.2
-                // make slash thinner by reducing base scale multiplier and glow
+                float lifeFrac = fmaxf(0.0f, p->lifetime / 0.2f);
                 float baseScale = (p->areaRadius > 0.0f) ? (p->areaRadius * 1.0f / ih) : (p->radius * 0.9f / ih);
                 float scale = baseScale * (1.0f + 0.16f * (1.0f - lifeFrac));
                 Rectangle src = {0, 0, iw, ih};
                 Rectangle dst = {renderPos.x - (iw*scale)/2.0f, renderPos.y - (ih*scale)/2.0f, iw*scale, ih*scale};
                 float deg = p->rotation * 180.0f / PI;
-                // subtle glow ring under the slash
-                Color glow = Fade(GOLD, 0.16f * (1.0f - lifeFrac));
-                DrawCircleV(renderPos, (iw*scale)/2.0f * 0.5f, glow);
+                // Stronger glow for ultimates
+                Color glow = p->areaRadius > 0.0f ? Fade(SKYBLUE, 0.28f * (1.0f - lifeFrac)) : Fade(GOLD, 0.16f * (1.0f - lifeFrac));
+                DrawCircleV(renderPos, (iw*scale)/2.0f * 0.7f, glow);
                 DrawTexturePro(slashTexture, src, dst, {iw*scale/2.0f, ih*scale/2.0f}, deg, WHITE);
             } else {
-                // Draw main projectile as bright red with small white core
-                DrawCircleV(renderPos, p->radius + 2.0f, RED);
+                // Draw main projectile using its champion-unique color with a small bright core
+                DrawCircleV(renderPos, p->radius + 2.0f, p->projectileColor);
                 DrawCircleV(renderPos, p->radius * 0.5f, WHITE);
                 if (p->areaRadius > 0.0f) {
-                    DrawCircleLines((int)renderPos.x, (int)renderPos.y, p->areaRadius, ORANGE);
+                    // Stronger glow for ultimates
+                    DrawCircleV(renderPos, p->areaRadius * 0.7f, Fade(SKYBLUE, 0.18f));
+                    DrawCircleLines((int)renderPos.x, (int)renderPos.y, p->areaRadius, Fade(p->projectileColor, 0.5f));
                 }
             }
         }
@@ -1098,6 +1357,13 @@ public:
          // Vẽ Bench UI
         DrawBench();
         DrawText(phase == GamePhase::PREPARATION_PHASE ? "PHASE: PREP" : "PHASE: COMBAT", 1100, 10, 20, WHITE);
+        // Display gold, HP, and level in the upper-right corner
+        DrawText(TextFormat("Gold: %i", shop.gold), 1100, 40, 18, YELLOW);
+        if (lastInterestAwarded > 0) DrawText(TextFormat("(+%i)", lastInterestAwarded), 1180, 40, 14, SKYBLUE);
+        DrawText(TextFormat("HP: %i", playerHP), 1100, 65, 18, RED);
+        DrawText(TextFormat("Lv %i  XP: %i/%i", playerLevel, playerXP, xpToNextLevel), 1100, 90, 15, WHITE);
+        // Draw trait synergy UI
+        DrawSynergyUI();
 
         EndDrawing();
     }

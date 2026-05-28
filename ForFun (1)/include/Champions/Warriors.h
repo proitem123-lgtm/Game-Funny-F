@@ -83,6 +83,7 @@ public:
     std::vector<std::unique_ptr<Projectile>> CastUltimateProjectiles() override {
         std::vector<std::unique_ptr<Projectile>> out;
         Vector2 pos = {0,0}; if (!components.empty()) { auto tc = dynamic_cast<TransformComponent*>(components[0].get()); if (tc) pos = tc->position; }
+        // Zed: Death Mark — huge single-target burst + shadow AoE
         auto p = std::make_unique<Projectile>(pos, Vector2{0,0}, 0.0f, (int)(stats.magicPower * 2.0f), 180.0f);
         p->isMagicDamage = true;
         p->lifetime = 0.35f;
@@ -108,6 +109,7 @@ public:
     std::vector<std::unique_ptr<Projectile>> CastUltimateProjectiles() override {
         std::vector<std::unique_ptr<Projectile>> out;
         Vector2 pos = {0,0}; if (!components.empty()) { auto tc = dynamic_cast<TransformComponent*>(components[0].get()); if (tc) pos = tc->position; }
+        // Yasuo: Last Breath — tornado slash that travels forward
         auto p = std::make_unique<Projectile>(pos, Vector2{600.0f,0.0f}, 8.0f, (int)(stats.magicPower * 2.2f), 200.0f);
         p->isMagicDamage = true;
         p->rotation = atan2f(p->velocity.y, p->velocity.x);
@@ -129,6 +131,18 @@ public:
             e->stats.hp -= dmg; if (e->stats.hp <= 0) e->isAlive = false;
         }
         stats.mana = 0;
+    }
+
+    std::vector<std::unique_ptr<Projectile>> CastUltimateProjectiles() override {
+        std::vector<std::unique_ptr<Projectile>> out;
+        Vector2 pos = {0,0}; if (!components.empty()) { auto tc = dynamic_cast<TransformComponent*>(components[0].get()); if (tc) pos = tc->position; }
+        // Riven: Blade of the Exile — huge AoE windslash
+        auto p = std::make_unique<Projectile>(pos, Vector2{0,0}, 0.0f, (int)(stats.ad * 3.0f), 200.0f);
+        p->isMagicDamage = false;
+        p->lifetime = 0.4f;
+        out.push_back(std::move(p));
+        stats.mana = 0;
+        return out;
     }
 };
 
