@@ -9,6 +9,9 @@ A Teamfight Tactics (TFT) inspired tower defense game built with C++17 and rayli
 - Economic system (gold, interest, XP progression)
 - Damage popups with color-coding (physical=ORANGE, magic=SKYBLUE)
 - Melee slash visuals with rotation towards targets
+- Star upgrade visuals for 2-star/3-star champions (silver/gold tint + aura)
+- Shop trait-completion preview highlights
+- Creep icon rendering, next-wave creep preview, HP heart bar, hit flash, death bursts, and screen shake
 - Creep aggro system (creeps attack nearby champions)
 - Multiple map layouts (3 paths with different obstacle patterns)
 
@@ -26,15 +29,16 @@ Root/
 │   ├── Champion.h         — Champion base class (Attack, CastUltimate, etc.)
 │   ├── Component.h        — Enums, constants, Stats struct, base Component
 │   ├── Entity.h           — Entity, Creep (+ 15 subclasses), Projectile, DamagePopup
-│   ├── Stats.h            — StatRegistry (20 champions), DPS/TTK helpers
-│   ├── GameEngine.h       — Game loop, input, wave spawning, rendering (~1116 lines)
+│   ├── Stats.h            — StatRegistry (40 champions), DPS/TTK helpers
+│   ├── GameEngine.h       — Game loop, input, wave spawning, rendering, visual effects
 │   ├── TftGame.h          — ShopManager, TraitManager, ShopItem
 │   └── Champions/
-│       ├── Rangers.h      — Ashe, Caitlyn, Jinx, Vayne, Ezreal, Draven
-│       ├── Warriors.h     — Garen, Sett, Zed, Yasuo, Riven
-│       ├── Mages.h        — Diana, Lux, Annie, Sona, Morgana
-│       ├── Tanks.h        — Leona, Thresh
-│       └── Ionia.h        — Irelia, Katarina
+│       ├── AllChampions.h — All 40 champion subclasses used by the current game
+│       ├── Rangers.h      — Older grouped champion header
+│       ├── Warriors.h     — Older grouped champion header
+│       ├── Mages.h        — Older grouped champion header
+│       ├── Tanks.h        — Older grouped champion header
+│       └── Ionia.h        — Older grouped champion header
 ```
 
 > **Note:** `Champion.h` was extracted from `Entity.h` as a dedicated base class file. All champion subclasses now live in `include/Champions/` subdirectory and include `Champion.h` from the shared include path.
@@ -114,8 +118,8 @@ Root/
 
 #### `DamagePopup`
 - Floating UI number above the hit point
-- `position`, `value`, `life`, `duration`, `isMagic`
-- Color: SKYBLUE for magic, ORANGE for physical
+- `position`, `value`, `life`, `duration`, `isMagic`, `isHeal`
+- Color: SKYBLUE for magic, ORANGE for physical, LIME for healing
 
 **Modification Points**:
 - Add creep variants → subclass `Creep`, set stats/speed in constructor
@@ -129,7 +133,7 @@ Root/
 
 **Namespace `StatRegistry`**:
 - **`GetChampionBaseStats(name)`** → `Stats`:
-  - Single source of truth for all 20 champion stats
+  - Single source of truth for all 40 champion stats
   - Falls back to generic defaults if name not found
   - **Always update here when tuning stats** — do not hardcode in constructors
 - **Helpers**:
@@ -138,8 +142,8 @@ Root/
   - `ComputeDPS(attacker, target)`: (phys + magic) × attackSpeed
   - `EstimateTTK(attacker, target)`: target.hp / DPS
 
-**All 20 registered champions**:
-Ashe, Garen, Irelia, Caitlyn, Sett, Diana, Annie, Lux, Leona, Jinx, Vayne, Zed, Yasuo, Sona, Morgana, Riven, Katarina, Ezreal, Thresh, Draven
+**All 40 registered champions**:
+Ashe, Garen, Annie, Nidalee, Olaf, Warwick, Maokai, Kassadin, TwistedFate, Vi, Tristana, Ziggs, Caitlyn, Irelia, Lux, Leona, Vayne, Ezreal, Sona, KhaZix, Gangplank, Shyvana, Sett, Diana, Jinx, Morgana, Riven, Katarina, Nocturne, Veigar, Zed, Yasuo, Draven, Thresh, Ahri, Jax, AurelionSol, Kayle, Lillia, Samira
 
 **Modification Points**:
 - Tune any champion → edit the static table in `GetChampionBaseStats()`
@@ -161,6 +165,7 @@ Ashe, Garen, Irelia, Caitlyn, Sett, Diana, Annie, Lux, Leona, Jinx, Vayne, Zed, 
 - `icon`: `Texture2D` artwork
 - `iconPath`: asset file path string
 - `target`: `Entity*` (AI target pointer, reserved for future targeting logic)
+- `hitFlashTimer`: short white flash timer after a creep projectile/proximity hit
 
 **Constructor**:
 - Loads stats from `StatRegistry::GetChampionBaseStats(name)` if incoming stats are zeroed
@@ -178,20 +183,14 @@ Ashe, Garen, Irelia, Caitlyn, Sett, Diana, Annie, Lux, Leona, Jinx, Vayne, Zed, 
 
 ---
 
-### 5. **Champions/** — Champion Subclasses (20 total)
+### 5. **Champions/** — Champion Subclasses (40 total)
 
 Each subclass:
 - Calls `Champion(name, stats, cost, {traits}, iconPath)` in constructor
 - Overrides `CastUltimateProjectiles()` (and sometimes `CastUltimate()` for legacy immediate effects)
 - Sets `isMelee = true` explicitly for melee units (as a safety override)
 
-| File | Champions | Trait | Notes |
-|------|-----------|-------|-------|
-| Rangers.h | Ashe, Caitlyn, Jinx, Vayne, Ezreal, Draven | RANGER | Ranged physical/hybrid |
-| Warriors.h | Garen, Sett, Zed, Yasuo, Riven | WARRIOR | Melee high-AD |
-| Mages.h | Diana, Lux, Annie, Sona, Morgana | MAGE | Magic AoE; Diana overrides `Attack()` for melee slash |
-| Tanks.h | Leona, Thresh | TANK | High HP/resist, freeze ults |
-| Ionia.h | Irelia, Katarina | IONIA | Melee hybrid, short-range AoE ults |
+`include/Champions/AllChampions.h` is the active aggregate header and contains all 40 champion subclasses. The older grouped headers (`Rangers.h`, `Warriors.h`, `Mages.h`, `Tanks.h`, `Ionia.h`) still exist, but `GameEngine.h` includes `AllChampions.h` for the current shop/factory list.
 
 **Notable champion behaviors**:
 - **Ashe**: pierce projectile with freeze (applyFreeze=true, freezeDuration=2s)
@@ -215,8 +214,7 @@ Each subclass:
        std::vector<std::unique_ptr<Projectile>> CastUltimateProjectiles() override { ... }
    };
    ```
-3. Register factory lambda in `Game()` constructor in `GameEngine.h` using `champFactory.emplace()`
-4. Add `ShopItem{new MyHero(), "MyHero", cost}` to `shop.pool` in `TftGame.h`
+3. Register it in `Game()` with `RegisterChampion<MyHero>("MyHero", cost)`. This creates the factory lambda and adds the shop prototype from one catalog-style call.
 
 ---
 
@@ -232,7 +230,7 @@ Each subclass:
 **`class ShopManager`**:
 - `gold`: player currency (starts at 10)
 - `xp`: currently tracked but unused for level-gating
-- `pool`: 20-champion pool, partitioned by cost tier (1–5)
+- `pool`: champion prototype pool, partitioned by cost tier (1–5). The current game clears and rebuilds it from `Game::RegisterChampion<T>()` so factory registration and shop prototypes stay aligned.
 - `Reroll(currentShop, playerLevel)`: fills 5 slots using level-based cost-tier odds:
   - Level 1: 80% cost-1, 20% cost-2
   - Level 2: 60% cost-1, 30% cost-2, 10% cost-3
@@ -249,14 +247,14 @@ shop.gold += lastInterestAwarded;
 ```
 
 **Modification Points**:
-- Add champion → add `ShopItem` to pool
+- Add champion → add one `RegisterChampion<T>()` call in `Game()`; avoid separately editing a factory and shop pool entry when possible.
 - Add trait effect → extend `TraitManager::ApplyBuffs()`
 - Adjust shop odds → edit level-tier percentages in `Reroll()`
 - Change reroll cost → find `gold -= 2` in `GameEngine.h`
 
 ---
 
-### 7. **GameEngine.h** — Main Game Loop (~1116 lines)
+### 7. **GameEngine.h** — Main Game Loop, UI, and Visual Effects
 **Purpose**: The `Game` class that owns all state and drives every subsystem.
 
 **Key private fields**:
@@ -279,8 +277,10 @@ shop.gold += lastInterestAwarded;
 **Key methods**:
 
 `InstantiateChampionByName(name)` → `Champion*`:
-- Factory function using `unordered_map` lookup over 20 champion names
+- Factory function using `unordered_map` lookup over 40 champion names
 - Returns heap-allocated champion (caller wraps in shared_ptr)
+- `RegisterChampion<T>(name, cost)`: adds the factory lambda and the shop prototype together.
+- `creepIcons`: generated/loaded texture registry used by creep spawning, drawing, and next-wave preview.
 
 `TryMergeByName(name, star)`:
 - While ≥ 3 copies of (name, star) exist → remove 2 extras, upgrade base: `starLevel++`, `ad *= 2`, `hp *= 2`, `maxHp *= 2`
@@ -295,24 +295,27 @@ shop.gold += lastInterestAwarded;
 - Drop to board: on release, validates cell (not path, not obstacle, not occupied) → places champion, triggers merge check
 
 `UpdateCombat(dt)`:
-- Spawns creeps (rand pick from 15 types + boss variants every 10th); applies wave HP/resist scaling
+- Spawns creeps from deterministic `CreepNameForWaveSlot()` preview data; applies wave HP/resist scaling
 - Validates aggro targets (clears dangling pointers to dead champions)
 - Processes champion attacks → collects projectiles
-- Updates projectile positions, handles collision/lifetime expiry, applies AoE damage, spawns popups
+- Updates projectile positions, handles collision/lifetime expiry, applies AoE damage, spawns color-coded popups
+- Applies champion hit flashes and screen shake when champions/player take damage
+- Adds creep death burst/dissolve effects and boss-death screen shake before removing dead creeps
 - Updates creep movement and aggro detection (`FindNearestChampionToCreep`)
 - Handles creep reaching path end → player takes damage, remove creep
 - Wave complete (all creeps dead/escaped) → award gold interest, increment wave, reset state, return to PREPARATION
 
 `Draw()`:
 - Draws grid, path cells (highlighted), obstacles
-- Draws champions on board (icon, health bar, mana bar, star indicators)
-- Draws bench champions
-- Draws shop items with cost/border color
+- Draws champions on board (icon, health bar, mana bar, star indicators, 2-star/3-star tint/aura, hit flash)
+- Draws bench champions with matching star tint/aura
+- Draws shop items with cost/border color and trait-threshold completion highlights
 - Draws projectiles (slash visuals with rotation + glow, ranged orbs)
-- Draws creeps (icon, health bar, freeze tint)
-- Draws damage popups (fade out over lifetime)
-- Draws merge effects (expanding ring)
-- Draws HUD: gold, HP, wave, level, interest preview, DPS debug on hover
+- Draws creeps using their `icon` texture instead of red-circle placeholders
+- Draws damage popups (fade out over lifetime, outlined, color-coded by physical/magic/heal)
+- Draws merge effects and creep death effects
+- Draws HUD: gold, heart HP bar, level, interest preview, traits, item panel
+- Draws next-wave creep icons beside the Ready button during preparation
 
 `SetMapLayout(index)`: loads path/obstacle cell lists, resets board occupancy and enemy state
 
@@ -415,11 +418,15 @@ all enemies dead or escaped:
 ### Difficulty Knobs (GameEngine.h)
 ```cpp
 int creepsToSpawn = 8;               // base count (grows +2/wave, starts at 10 after wave 1)
-float hpPerWaveMultiplier = 1.08f;   // +8% HP per wave
+float hpPerWaveMultiplier = 1.10f;   // +10% HP per wave (round multiplier)
 float resistPerWaveAdd = 3.0f;       // +3 phys & magic resist per wave
 float initialWaveHpMultiplier = 0.77f; // wave 1 HP scalar
 float spawnInterval = 2.0f;          // seconds between creep spawns
 ```
+
+Additional recent adjustments applied in code:
+- Base buff: spawned creeps receive an immediate 20% increase to HP, AD, and resists (applied before per-round scaling).
+- Aggro attack speed scaling: creeps' attack rate is scaled by round using multiplier formula `1.5 + 0.25 * waveNumber` (applied as attacks-per-second multiplier).
 
 ### Merge Scaling (TryMergeByName)
 ```cpp
@@ -445,6 +452,75 @@ isMelee = (stats.range <= 1.6f);  // set in Champion constructor
 
 ---
 
+## 🚀 Performance Optimizations (Session #1)
+
+The following optimizations were implemented to reduce lag during gameplay:
+
+### 1. Removed Debug `std::cout` from Hot Combat Path
+- **File**: `include/Champion.h` - Ranged attack method
+- **Before**: Every champion attack printed `[DEBUG] <name> fired projectile (damage=...)` to console
+- **Impact**: Console I/O is extremely slow; was blocking the render thread on every single attack
+- **Fix**: Removed the debug print statement entirely
+
+### 2. O(1) Path Cell Lookup via `PathGrid`
+- **File**: `include/GameEngine.h`
+- **Before**: `IsPathCell(gx, gy)` iterated the entire `pathCells` vector (up to 22 entries) every call. Called **60+ times per frame** (once per grid cell in render loop + drag operations)
+- **After**: Added `PathGrid` struct with a 2D boolean grid `cells[GRID_HEIGHT][GRID_WIDTH]`. Built once in `SetMapLayout()`. `IsPathCell` is now a simple array lookup
+- **Helper function**: `DistSq(a, b)` added for distance-squared comparisons to avoid expensive `sqrt()` when full distance isn't needed
+
+### 3. Fixed Duplicate `#pragma once` in Entity.h
+- Was causing a compiler warning/error
+
+---
+
+## 🐛 Garen (Melee Champions) Not Dealing Damage - FIXED
+
+- **File**: `include/Champion.h` - `Attack()` melee branch
+- **Root cause**: The melee slash was spawned at `championPos + dir * 28px` (28 pixels ahead of champion). Garen has range = 1 tile (80px). With the slash at 28px and AoE radius 44px, the effective reach was only 72px — **missing the enemy** at 80px
+- **Fix**: Changed slash position from offset-ahead to **centered on the target** (`target->position`). Increased areaRadius from 44px to 52px for safety. Now all melee attacks hit their intended target
+
+---
+
+## 💰 End-of-Round Gold Reward - IMPROVED
+
+- **File**: `include/GameEngine.h` - `EndCombatRound()`
+- **Before**: Only gave interest (1g per 10g saved, max 5)
+- **After**: Gives **5 base gold** + **0-5 bonus gold** (random) + **interest** (1g per 10g saved, max 5)
+- Total per round: **5 to 15 gold** depending on savings
+- Matches TFT economy mechanics
+
+---
+
+## 📦 Expanded Item System (36+ Items)
+
+### 8 Base Components (drop from creeps):
+| Item | Effect |
+|------|--------|
+| B.F. Sword | +15 AD |
+| Recurve Bow | +20% AS |
+| Needlessly Large Rod | +20 AP |
+| Chainmail | +120 HP |
+| Negatron Cloak | +80 HP, +5 AP |
+| Giant's Belt | +200 HP |
+| Tear of the Goddess | +10 AP, +3 AD |
+| Spatula | +50 HP, +5 AP |
+
+### 28 Combined Items (press C to combine 2 items):
+| Category | Items |
+|----------|-------|
+| **Offensive** | Infinity Edge, Bloodthirster, Deathblade, Hextech Gunblade, Spear of Shojin |
+| **Attack Speed** | Guinsoo's Rageblade, Runaan's Hurricane, Statikk Shiv, Rapid Firecannon, Titan's Resolve, Giant Slayer |
+| **Ability Power** | Rabadon's Deathcap, Morellonomicon, Zhonya's Hourglass, Luden's Echo, Jeweled Gauntlet, Ionic Spark |
+| **Defensive** | Warmog's Armor, Bramble Vest, Sunfire Cape, Frozen Heart, Guardian Angel |
+| **HP/Belt** | Redemption, Zephyr, Gargoyle Stoneplate |
+| **Tear** | Archangel's Staff, Chalice of Power, Hand of Justice, Blue Buff |
+| **Cloak** | Dragon's Claw, Quicksilver |
+| **Spatula** | Force of Nature, Youmuu's Ghostblade, Mage Hat, Knight's Vow, Frozen Mallet |
+
+- **File**: `include/GameItemMerge.h` - Updated `GetBaseComponentPool()` and `GetCombineRecipes()`
+
+---
+
 ## Known Issues & Debt
 
 1. **Stat duplication** — Stats are defined both in champion subclass constructors AND in `StatRegistry`. The constructor stats shadow registry stats unless hp==0. Prefer passing `{}` or `{0}` in constructors and relying fully on the registry.
@@ -453,7 +529,7 @@ isMelee = (stats.range <= 1.6f);  // set in Champion constructor
 4. **`CastUltimate` (legacy) vs `CastUltimateProjectiles`** — two parallel APIs exist; several champions only implement one. Gradually consolidate to the projectile API.
 5. **`rand()` without modular bias correction** — `rand() % 15` has slight bias for non-power-of-two moduli; acceptable for gameplay but worth noting.
 6. **All champion `.h` files in `Champions/` include `../Champion.h`** — if the directory structure changes, all paths break.
-7. **TftGame.h pool memory leak** — `ShopItem::champion` pointers in the pool are never deleted (allocated with `new` in pool initialization). The game works because they persist for the session, but cleanup is missing.
+7. **Shop prototype lifetime** — `ShopItem::champion` pointers are still heap-allocated prototypes and are not deleted on shutdown. The pool is now rebuilt through `RegisterChampion<T>()`, but ownership cleanup is still missing.
 
 ### ✅ Fixed Issues (from original debt list)
 - **`maxHp` not updated on merge** — FIXED: `TryMergeByName` now doubles `stats.maxHp` alongside `stats.hp`
@@ -480,7 +556,7 @@ isMelee = (stats.range <= 1.6f);  // set in Champion constructor
    };
    ```
 3. Register factory lambda in `Game()` constructor: `champFactory.emplace("MyHero", []() -> Champion* { return new MyHero(); });`
-4. Add `ShopItem{new MyHero(), "MyHero", cost}` to `shop.pool` in `TftGame.h`
+4. Add `RegisterChampion<MyHero>("MyHero", cost)` to the catalog block in `Game()` so factory creation and the shop prototype are registered together.
 
 ### Adding a New Trait
 1. Add to `Trait` enum in `Component.h`
@@ -489,7 +565,9 @@ isMelee = (stats.range <= 1.6f);  // set in Champion constructor
 
 ### Adding a New Creep
 1. Subclass `Creep` in `Entity.h`, set stats/speed in constructor
-2. Add `case N: creep = make_shared<MyCreep>(icon); break;` in `UpdateCombat` spawn block
+2. Add an icon entry in `LoadCreepIcons()`
+3. Add the name to the order in `CreepNameForWaveSlot()`
+4. Add a branch in `CreateCreepByName()`
 
 ### Adding a New Map Layout
 1. Add path cell list to `pathLayouts` in `Game` constructor
@@ -537,7 +615,7 @@ $env:PATH = 'C:\mingw64\bin;' + $env:PATH
 |--------|------|---------------------|
 | Base types & config | Component.h | Enums, Stats, Component, TransformComponent |
 | Entities | Entity.h | Entity, Creep (×16), Projectile, DamagePopup |
-| Stats & balance | Stats.h | StatRegistry (20 champs), DPS/TTK helpers |
+| Stats & balance | Stats.h | StatRegistry (40 champs), DPS/TTK helpers |
 | Champion base | Champion.h | Champion, Attack(), CastUltimateProjectiles() |
 | Rangers | Champions/Rangers.h | Ashe, Caitlyn, Jinx, Vayne, Ezreal, Draven |
 | Warriors | Champions/Warriors.h | Garen, Sett, Zed, Yasuo, Riven |
@@ -545,7 +623,7 @@ $env:PATH = 'C:\mingw64\bin;' + $env:PATH
 | Tanks | Champions/Tanks.h | Leona, Thresh |
 | Ionia | Champions/Ionia.h | Irelia, Katarina |
 | Shop & economy | TftGame.h | ShopManager, TraitManager, ShopItem |
-| Game loop | GameEngine.h | Game class, Run/HandleInput/UpdateCombat/Draw |
+| Game loop & visuals | GameEngine.h | Game class, Run/HandleInput/UpdateCombat/Draw, effects, previews |
 | Entry point | Main.cpp | main() |
 | Balance testing | playtest.cpp | StatRegistry-based DPS/TTK reports |
 
@@ -554,7 +632,7 @@ $env:PATH = 'C:\mingw64\bin;' + $env:PATH
 ## Best Practices for Modification
 
 1. **Stat tuning** — Always use `Stats.h` registry table. Pass `{}` in constructors so registry is the single source.
-2. **New champions** — Copy nearest archetype subclass, override `CastUltimateProjectiles()`, pass `{}` stats, add to registry, factory, and pool.
+2. **New champions** — Copy nearest archetype subclass, override `CastUltimateProjectiles()`, pass `{}` stats, add to registry, then add one `RegisterChampion<T>()` call.
 3. **Difficulty** — Adjust multipliers in `GameEngine.h` private fields; do not edit individual creep HP.
 4. **`maxHp` on merge** — Already fixed: `TryMergeByName` doubles `stats.maxHp` alongside `stats.hp`.
 5. **Coordinate system** — Champions use local tile coords; creeps use world pixel coords. Add `startX/startY` offset when comparing positions across the two systems.
@@ -562,6 +640,7 @@ $env:PATH = 'C:\mingw64\bin;' + $env:PATH
 7. **Testing** — Use a headless balance script (`playtest.cpp`) to verify DPS/TTK after stat changes before GUI testing.
 8. **Compilation** — Build with `g++ -std=c++17 -Wall` to catch all warnings. The project compiles with zero warnings.
 9. **Gold economy** — `Reroll()` does NOT deduct gold internally. The caller (`HandleInput`) handles gold deduction. This avoids double-deduction bugs.
+10. **Visual effects** — Keep transient visuals in small effect structs (`MergeEffect`, `BloodEffect`, `DeathEffect`, `DamagePopup`) and update/remove them in `UpdateCombat()` before drawing.
 
 ---
 
@@ -613,6 +692,87 @@ This project mixes modern smart pointers for ownership with occasional raw point
 
 See `docs/PointersGuide.md` for an expanded tutorial and `examples/PointerExamples.cpp` for runnable examples that demonstrate lifetimes, `weak_ptr`, and basic observer patterns.
 
+---
+
+## Additional Developer Notes (recommended refactors & file-splitting)
+
+The codebase currently favors compact headers for quick iteration. For long-term maintenance and to address common bugs (ownership, include cycles, slow compile times), here are pragmatic steps and examples to split and harden the code.
+
+1) Move implementations into .cpp files
+  - Create `include/Entity.h` with only class/struct declarations and short inline accessors.
+  - Create `src/Entity.cpp` implementing long methods: `Creep::Update`, `Projectile::Update`, `DamagePopup::Update`, etc.
+  - Include `Champion.h` only in `src/Entity.cpp` when necessary to avoid circular includes.
+
+2) Champions per-file
+  - Each champion gets `include/Champions/<Name>.h` (declaration) and `src/Champions/<Name>.cpp` (implementation).
+  - Keep `include/Champions/AllChampions.h` as a convenience header that includes all champion headers, but prefer including only the specific champion header where required.
+
+3) GameEngine responsibilities
+  - Keep `GameEngine.h` for the `Game` class declaration but move the bulk of `UpdateCombat`, `Draw`, and helper functions into `src/GameEngine.cpp`.
+  - Extract map layout data into `data/maps.h` or JSON files parsed at runtime (helps to tune path/obstacle layouts without recompiling).
+
+4) Pointer ownership & aggro
+  - Currently `Creep::aggroTarget` is a raw `Entity*`. Replace with `std::weak_ptr<Champion>`:
+    - Store champions on the board as `std::shared_ptr<Champion>` (already done).
+    - When a creep selects a target, set `aggroTargetWeak = shared_ptr_to_champ`.
+    - When using, lock the weak_ptr and ensure the champion is still alive.
+  - Advantage: prevents dangling pointers when champions are removed and clarifies ownership.
+
+5) Coordinate invariants
+  - Centralize coordinate conversions in a `BoardUtils` helper with functions:
+    - `Vector2 GetBoardCellCenter(int gx, int gy)`
+    - `Vector2 WorldToBoardLocal(Vector2 world)`
+  - Use these helpers everywhere for consistency (placing champions, spawning projectiles, waypoint calculations).
+
+6) Tests and small harnesses
+  - Add `tests/aggro_test.cpp` to validate `FindNearestChampionToCreep` with multiple champion positions (unit tests without raylib dependency).
+  - Add `tests/stat_registry_test.cpp` to ensure `StatRegistry::GetChampionBaseStats()` returns expected values and that damage formulas are stable.
+
+7) Quick runtime debugging helpers
+  - Add `#define DEBUG_COMBAT` guarded logging for: target acquisition, projectile spawn (who → target), projectile impact (who hit), and creep aggro clear events.
+  - Keep these logs off by default for performance.
+
+## Summary
+
+These changes make the codebase easier to navigate and reduce classes of bugs related to ownership, coordinate mismatch, and compile-time coupling. Start by extracting the heaviest translation units (`GameEngine`, `Entity`, `Champions`) to .cpp files and standardizing pointers for aggro targets.
+
 End of Blueprint.
 
 $env:PATH = 'C:\mingw64\bin;' + $env:PATH; g++ -std=c++17 -O2 -Wall Main.cpp -I./include -L./lib -lraylib -lopengl32 -lgdi32 -lwinmm -static-libgcc -static-libstdc++ -o TftGame.exe 2>&1; $LASTEXITCODE
+
+## Recent Gameplay Behaviour Changes
+
+The following gameplay tweaks were implemented to make creep behavior more tactical and to rebalance rewards:
+
+- Visual polish added in `GameEngine.h` / `Champion.h`:
+  - 2-star champions draw with a silver tint/aura; 3-star champions draw with a gold tint/aura and extra sparkle particles.
+  - Shop items call `ShopTraitCompletion()` and highlight champions that would complete the next trait threshold if bought/fielded.
+  - Creeps now draw their `icon` texture. Missing type-specific art is covered by generated fallback icons from `LoadCreepIcons()`.
+  - The Ready button area previews the next five creep types using the same `CreepNameForWaveSlot()` data used by spawning.
+  - Player HP is shown as a heart icon plus a bar, instead of only text.
+  - Screen shake triggers when the player takes damage, a champion is hit, or a boss dies.
+  - Champion hit flash uses `Champion::hitFlashTimer` and briefly overlays white on damaged champions.
+  - Creep death creates a `DeathEffect` burst/dissolve before the creep is removed.
+  - Damage numbers are outlined and color-coded: ORANGE physical, SKYBLUE magic, LIME healing.
+
+- Champion/shop data registration changed:
+  - `Game::RegisterChampion<T>(name, cost)` now registers both the `champFactory` lambda and the shop prototype entry.
+  - The game clears the old `ShopManager::pool` initializer and rebuilds the active shop pool from the registration catalog in `Game()`.
+  - This reduces factory/shop drift, but the prototype pointers are still raw owning allocations and should eventually be wrapped or cleaned up.
+
+- Creep attack damage now scales by the champion trait of their target:
+  - If the creep attacks a `TANK` trait champion → damage × 1.8
+  - If the target is `BRUISER` or `WARRIOR` → damage × 1.5
+  - Otherwise → damage × 1.0
+  - Implementation: applied in `Creep::Attack()` (see `include/Entity.h`) when creating the attack projectile.
+
+- Creeps no longer chase champions off their path. Behavior now:
+  - Creeps always follow their configured `waypoints` (path) to the end.
+  - If a creep acquires an aggro target (a nearby champion), it will slow down while attacking but will continue moving along the waypoint path (no off-path chasing).
+  - This avoids path divergence and ensures predictable path traversal while enabling simultaneous move+attack.
+  - Implementation: `Creep::Update()` reduces move speed while `aggroTarget` is set but continues waypoint advancement (see `include/Entity.h`).
+
+- Gold rewards for killing creeps reduced by 20%:
+  - Killing a creep now awards 80% of its `goldReward` (rounded down). This was applied in `Game::UpdateCombat()` where rewards are added to `shop.gold` (see `include/GameEngine.h`).
+
+These notes are intended to guide further tuning. If you'd like different multipliers (e.g., 2.0× for tanks or smaller reductions to gold), I can adjust the constants in `Entity.h` / `GameEngine.h` and re-run quick playtests.

@@ -3,6 +3,7 @@
 
 #include "Entity.h"
 #include "Stats.h"
+#include "Item.h"
 #include <cfloat>
 #include <string>
 #include <vector>
@@ -22,6 +23,15 @@ public:
     Texture2D icon = {0};
     std::string iconPath;
     Entity* target = nullptr;
+    float hitFlashTimer = 0.0f;
+    bool placementBonusApplied = false;
+    float placementBonusArmor = 0.0f;
+    float placementBonusMagicResist = 0.0f;
+    float placementBonusAttackSpeed = 0.0f;
+    float placementBonusRange = 0.0f;
+    std::string placementBonusLabel;
+    // Item slots (max 3). Items apply additive stat bonuses when equipped.
+    std::vector<Item> items;
     // Flag used by creep proximity damage system: a creep that has hit this champion 
     // sets this to true so it doesn't double-hit. Reset on combat start.
     bool hitByCreep = false;
@@ -45,6 +55,32 @@ public:
         if (icon.id == 0 && !iconPath.empty()) {
             icon = LoadTexture(iconPath.c_str());
         }
+    }
+
+    // Equip an item (returns true if equipped). Does not duplicate more than MAX_ITEMS_PER_CHAMPION.
+    bool EquipItem(const Item &it) {
+        if ((int)items.size() >= MAX_ITEMS_PER_CHAMPION) return false;
+        items.push_back(it);
+        // apply stat bonuses
+        stats.ad += it.bonusAd;
+        stats.magicPower += it.bonusAp;
+        stats.maxHp += it.bonusHp;
+        stats.hp += it.bonusHp; // keep current hp proportional (simple)
+        stats.attackSpeed += it.bonusAttackSpeed;
+        return true;
+    }
+
+    // Remove item by index and revert stats (best-effort)
+    bool RemoveItemAt(int idx) {
+        if (idx < 0 || idx >= (int)items.size()) return false;
+        const Item &it = items[idx];
+        stats.ad -= it.bonusAd;
+        stats.magicPower -= it.bonusAp;
+        stats.maxHp -= it.bonusHp;
+        if (stats.hp > stats.maxHp) stats.hp = stats.maxHp;
+        stats.attackSpeed -= it.bonusAttackSpeed;
+        items.erase(items.begin() + idx);
+        return true;
     }
 
     // Legacy convenience (keeps old behavior)
@@ -76,28 +112,33 @@ public:
                 auto tc = dynamic_cast<TransformComponent*>(components[0].get()); if (tc) cPos = tc->position;
             }
             // check range for any enemy
-            float atkDist = this->stats.range * TILE_SIZE;
-            bool hasTarget = false;
-            for (auto &e : enemies) if (e->isAlive && Vector2Distance(e->position, cPos) <= atkDist) { hasTarget = true; break; }
-            if (hasTarget) {
+            float atkDist = this->stats.range * TILE_SIZE + 12.0f; // add small buffer for placement offsets
+            std::shared_ptr<Creep> target = nullptr;
+            float bestTargetDist = atkDist;
+            for (auto &e : enemies) {
+                if (!e->isAlive) continue;
+                float d = Vector2Distance(e->position, cPos);
+                if (d <= bestTargetDist) {
+                    bestTargetDist = d;
+                    target = e;
+                }
+            }
+            if (target) {
                 stats.attackTimer += dt;
                 if (stats.attackTimer >= (1.0f / stats.attackSpeed)) {
                     std::vector<std::unique_ptr<Projectile>> out;
                     int damage = (int)this->stats.ad;
-                    auto p = std::make_unique<Projectile>(cPos, Vector2{0,0}, 0.0f, damage, 14.0f);
-                    p->lifetime = 0.12f;
+                    Vector2 dir = Vector2Normalize(Vector2Subtract(target->position, cPos));
+                    if (Vector2Length(dir) <= 0.001f) dir = {1.0f, 0.0f};
+                    // Center slash on target position so the AoE always hits the intended target
+                    Vector2 slashPos = target->position;
+                    auto p = std::make_unique<Projectile>(slashPos, Vector2{0,0}, 28.0f, damage, 52.0f);
+                    p->lifetime = 0.14f;
+                    p->maxLifetime = p->lifetime;
                     p->isSlash = true;
                     p->isMagicDamage = false;
-                    // find nearest visible enemy to orient the slash
-                    float bestD = FLT_MAX; std::shared_ptr<Creep> best = nullptr;
-                    for (auto &e : enemies) if (e->isAlive) {
-                        float d = Vector2Distance(e->position, cPos);
-                        if (d < bestD) { bestD = d; best = e; }
-                    }
-                    if (best) {
-                        Vector2 dir = Vector2Normalize(Vector2Subtract(best->position, cPos));
-                        p->rotation = atan2f(dir.y, dir.x);
-                    }
+                    p->rotation = atan2f(dir.y, dir.x);
+                    p->projectileColor = {255, 210, 95, 255};
                     
                     out.push_back(std::move(p));
                     stats.mana += 10;
@@ -113,7 +154,7 @@ public:
         }
 
         // Ranged default behavior (creates projectile towards nearest enemy)
-        float atkDist = this->stats.range * TILE_SIZE;
+    float atkDist = this->stats.range * TILE_SIZE + 12.0f; // allow slight positional offsets
         Creep* closest = nullptr;
         Vector2 cPos = {0,0};
         if (!components.empty()) {
@@ -140,22 +181,20 @@ public:
                     damage = physPart + magPart;
                 }
 
-                std::vector<std::unique_ptr<Projectile>> projectiles;
-                Vector2 atkPos = cPos;
-                Vector2 tgtPos = closest->position;
-                Vector2 dir = Vector2Normalize(Vector2Subtract(tgtPos, atkPos));
-                auto p = std::make_unique<Projectile>(atkPos, Vector2Scale(dir, 500.0f), 5.0f, (int)damage, 0.0f);
+                std::vector<std::unique_ptr<Projectile>> projOut;
+                Vector2 dir = Vector2Normalize(Vector2Subtract(closest->position, cPos));
+                auto p = std::make_unique<Projectile>(cPos, Vector2Scale(dir, 500.0f), 5.0f, (int)damage, 0.0f);
                 // mark projectile type by dominant contributor (magic vs physical)
                 p->isMagicDamage = (magPart > physPart);
-                projectiles.push_back(std::move(p));
+                projOut.push_back(std::move(p));
 
                 stats.mana += 10;
                 if (stats.mana >= stats.maxMana) {
                     auto ult = CastUltimateProjectiles();
-                    for (auto &up : ult) projectiles.push_back(std::move(up));
+                    for (auto &up : ult) projOut.push_back(std::move(up));
                 }
                 stats.attackTimer = 0;
-                return projectiles;
+                return projOut;
             }
         }
         return {};

@@ -1,15 +1,45 @@
 #include "Entity.h"
 #include "Champion.h"
 #include "Champions/AllChampions.h"
+#include "GameConstants.h"
+#include "GameItemMerge.h"
 #include "TftGame.h"
 #include <unordered_map>
+#include <unordered_set>
 #include <functional>
 #include <cfloat>
 #include <ctime>
 #include <cstdlib>
+#include <algorithm>
 #include "Component.h"
 
 #define MAX_BENCH_SIZE 9
+
+// Fast path cell lookup using a 2D boolean grid
+struct PathGrid {
+    bool cells[GRID_HEIGHT][GRID_WIDTH] = {};
+    void Build(const std::vector<Vector2> &pathCells) {
+        for (int y = 0; y < GRID_HEIGHT; y++)
+            for (int x = 0; x < GRID_WIDTH; x++)
+                cells[y][x] = false;
+        for (auto &p : pathCells) {
+            int gx = (int)p.x;
+            int gy = (int)p.y;
+            if (gx >= 0 && gx < GRID_WIDTH && gy >= 0 && gy < GRID_HEIGHT)
+                cells[gy][gx] = true;
+        }
+    }
+    bool IsPath(int gx, int gy) const {
+        if (gx < 0 || gx >= GRID_WIDTH || gy < 0 || gy >= GRID_HEIGHT) return false;
+        return cells[gy][gx];
+    }
+};
+
+static inline float DistSq(const Vector2 &a, const Vector2 &b) {
+    float dx = a.x - b.x;
+    float dy = a.y - b.y;
+    return dx*dx + dy*dy;
+}
 
 
 class Game {
@@ -35,6 +65,7 @@ private:
     const int shopStartX = 80;
     const int shopStartY = 590;
     std::vector<std::vector<bool>> boardOccupied;
+    PathGrid pathGrid; // O(1) path cell lookup
     std::vector<Vector2> pathCells;
     std::vector<std::vector<Vector2>> pathLayouts;
     std::vector<std::vector<Vector2>> obstacleLayouts;
@@ -54,9 +85,9 @@ private:
     float spawnTimer = 0.0f;
     float spawnInterval = 2.0f;
     // scaling factors applied per wave
-    float hpPerWaveMultiplier = 1.08f; // +8% HP per wave (so early waves are easier)
-    float resistPerWaveAdd = 3.0f; // +3 armor & magic resist per wave
-    float initialWaveHpMultiplier = 0.77f; // increased 10% to make wave 1 slightly harder
+    float hpPerWaveMultiplier = DEFAULT_HP_PER_WAVE_MULTIPLIER; // +10% HP per wave (stronger per round)
+    float resistPerWaveAdd = DEFAULT_RESIST_PER_WAVE_ADD; // +3 armor & magic resist per wave
+    float initialWaveHpMultiplier = DEFAULT_INITIAL_WAVE_HP_MULTIPLIER; // increased 10% to make wave 1 slightly harder
     // Player level / XP for shop odds
     int playerLevel = 1;
     int playerXP = 0;
@@ -64,20 +95,439 @@ private:
     int lastInterestAwarded = 0;
     // Projectiles spawned by champions
     std::vector<std::unique_ptr<Projectile>> projectiles;
+    // Dropped items that can be picked up
+    std::vector<Item> droppedItems;
+    std::vector<Item> globalItemPool;
+    float itemPanelScroll = 0.0f;
+    // Dragging state for items
+    bool isDraggingItem = false;
+    Item draggingItem;
+    int draggingItemOriginalIndex = -1;
     // Visual effects for merges
     struct MergeEffect { Vector2 pos; float life; float duration; };
     std::vector<MergeEffect> mergeEffects;
+    // Blood / hit effects (visual only)
+    struct BloodEffect { Vector2 pos; float life; float duration; float radius; };
+    std::vector<BloodEffect> bloodEffects;
+    struct DeathEffect { Vector2 pos; float life; float duration; float radius; Color color; Texture2D icon; };
+    std::vector<DeathEffect> deathEffects;
+    struct ImpactEffect { Vector2 pos; float life; float duration; float radius; Color color; bool slash; };
+    std::vector<ImpactEffect> impactEffects;
+    float screenShakeTimer = 0.0f;
+    float screenShakeDuration = 0.0f;
+    float screenShakeMagnitude = 0.0f;
+    Vector2 renderOffset = {0.0f, 0.0f};
+    int combatSpeedIndex = 2;
+    std::vector<float> combatSpeeds = {0.0f, 0.5f, 1.0f, 2.0f};
+    std::vector<std::string> combatSpeedLabels = {"PAUSE", "SLOW", "1X", "FAST"};
     // Floating damage popups
     std::vector<DamagePopup> damagePopups;
+    // Currently selected/hovered champion for info panel
+    Champion* selectedChamp = nullptr;
 
     // Helper factory to instantiate a Champion by its name (used by shop buy logic)
     // Factory map for champion instantiation. Register lambdas in the Game() constructor.
     std::unordered_map<std::string, std::function<Champion*()>> champFactory;
+    std::unordered_map<std::string, Texture2D> creepIcons;
 
     Champion* InstantiateChampionByName(const std::string &champName) {
         auto it = champFactory.find(champName);
         if (it != champFactory.end()) return it->second();
         return nullptr;
+    }
+
+    template <typename T>
+    void RegisterChampion(const std::string &name, int cost) {
+        champFactory.emplace(name, []() -> Champion* { return new T(); });
+        Champion* prototype = new T();
+        shop.pool.push_back({prototype, name, cost});
+    }
+
+    Texture2D MakeCreepIcon(Color bg, const char *label) {
+        Image img = GenImageColor(56, 56, Fade(BLACK, 0.0f));
+        ImageDrawCircle(&img, 28, 28, 25, bg);
+        ImageDrawCircleLines(&img, 28, 28, 25, Fade(WHITE, 0.75f));
+        ImageDrawText(&img, label, 18, 16, 24, WHITE);
+        Texture2D tex = LoadTextureFromImage(img);
+        UnloadImage(img);
+        return tex;
+    }
+
+    void LoadCreepIcons() {
+        creepIcons["Wolf"] = wolfTexture;
+        creepIcons["Spider"] = MakeCreepIcon({130, 60, 180, 255}, "S");
+        creepIcons["Slime"] = MakeCreepIcon({60, 190, 90, 255}, "L");
+        creepIcons["Skeleton"] = MakeCreepIcon({210, 210, 195, 255}, "K");
+        creepIcons["Brute"] = MakeCreepIcon({160, 70, 55, 255}, "B");
+        creepIcons["Archer"] = MakeCreepIcon({90, 170, 90, 255}, "A");
+        creepIcons["Goblin"] = MakeCreepIcon({80, 180, 80, 255}, "G");
+        creepIcons["Orc"] = MakeCreepIcon({50, 140, 60, 255}, "O");
+        creepIcons["Troll"] = MakeCreepIcon({90, 120, 145, 255}, "T");
+        creepIcons["Elemental"] = MakeCreepIcon({235, 140, 55, 255}, "E");
+        creepIcons["Phantom"] = MakeCreepIcon({115, 105, 210, 255}, "P");
+        creepIcons["Bandit"] = MakeCreepIcon({170, 115, 65, 255}, "B");
+        creepIcons["Warg"] = MakeCreepIcon({120, 90, 70, 255}, "W");
+        creepIcons["Dragon"] = MakeCreepIcon({205, 55, 45, 255}, "D");
+        creepIcons["Golem"] = MakeCreepIcon({125, 125, 125, 255}, "G");
+        creepIcons["Boss"] = bossTexture;
+    }
+
+    std::string CreepNameForWaveSlot(int slot) const {
+        if (slot % 10 == 9) return "Boss";
+        static const std::vector<std::string> order = {
+            "Wolf", "Spider", "Slime", "Skeleton", "Brute",
+            "Archer", "Goblin", "Orc", "Troll", "Elemental",
+            "Phantom", "Bandit", "Warg", "Dragon", "Golem"
+        };
+        int idx = (waveNumber * 3 + slot * 5) % (int)order.size();
+        return order[idx];
+    }
+
+    Texture2D GetCreepIcon(const std::string &name) const {
+        auto it = creepIcons.find(name);
+        if (it != creepIcons.end()) return it->second;
+        auto fallback = creepIcons.find("Wolf");
+        return (fallback != creepIcons.end()) ? fallback->second : Texture2D{0};
+    }
+
+    std::shared_ptr<Creep> CreateCreepByName(const std::string &creepName) {
+        Texture2D icon = GetCreepIcon(creepName);
+        if (creepName == "Wolf") return std::make_shared<Wolf>(icon);
+        if (creepName == "Spider") return std::make_shared<Spider>(icon);
+        if (creepName == "Slime") return std::make_shared<Slime>(icon);
+        if (creepName == "Skeleton") return std::make_shared<Skeleton>(icon);
+        if (creepName == "Brute") return std::make_shared<Brute>(icon);
+        if (creepName == "Archer") return std::make_shared<ArcherCreep>(icon);
+        if (creepName == "Goblin") return std::make_shared<Goblin>(icon);
+        if (creepName == "Orc") return std::make_shared<Orc>(icon);
+        if (creepName == "Troll") return std::make_shared<Troll>(icon);
+        if (creepName == "Elemental") return std::make_shared<Elemental>(icon);
+        if (creepName == "Phantom") return std::make_shared<Phantom>(icon);
+        if (creepName == "Bandit") return std::make_shared<Bandit>(icon);
+        if (creepName == "Warg") return std::make_shared<Warg>(icon);
+        if (creepName == "Dragon") return std::make_shared<Dragon>(icon);
+        if (creepName == "Boss") {
+            Stats bossStats = {1000.0f, 1000.0f, 50.0f, 0.0f, 1.0f, 0, 150, 0.7f, 0.0f, 100.0f, 100.0f};
+            return std::make_shared<Creep>(bossStats, CreepType::BOSS, icon, 5, 5);
+        }
+        return std::make_shared<Golem>(icon);
+    }
+
+    void StartScreenShake(float magnitude, float duration) {
+        screenShakeMagnitude = std::max(screenShakeMagnitude, magnitude);
+        screenShakeDuration = duration;
+        screenShakeTimer = duration;
+    }
+
+    void AddDeathEffect(const std::shared_ptr<Creep> &e) {
+        DeathEffect fx;
+        fx.pos = e->position;
+        fx.life = 0.0f;
+        fx.duration = (e->type == CreepType::BOSS) ? 0.8f : 0.45f;
+        fx.radius = (e->type == CreepType::BOSS) ? 36.0f : 24.0f;
+        fx.color = (e->type == CreepType::BOSS) ? GOLD : ORANGE;
+        fx.icon = e->icon;
+        deathEffects.push_back(fx);
+    }
+
+    void AddImpactEffect(Vector2 pos, Color color, float radius, bool slash = false) {
+        ImpactEffect fx;
+        fx.pos = pos;
+        fx.life = 0.0f;
+        fx.duration = slash ? 0.22f : 0.28f;
+        fx.radius = radius;
+        fx.color = color;
+        fx.slash = slash;
+        impactEffects.push_back(fx);
+    }
+
+    bool IsFrontlineCell(int gx, int gy) const {
+        for (auto &p : pathCells) {
+            int dx = abs((int)p.x - gx);
+            int dy = abs((int)p.y - gy);
+            if (dx + dy <= 1) return true;
+        }
+        return false;
+    }
+
+    bool IsBacklineCell(int gx, int gy) const {
+        return gy >= GRID_HEIGHT - 2;
+    }
+
+    bool IsCornerCell(int gx, int gy) const {
+        return (gx == 0 || gx == GRID_WIDTH - 1) && (gy == 0 || gy == GRID_HEIGHT - 1);
+    }
+
+    void ClearPlacementBonus(const std::shared_ptr<Champion> &champ) {
+        if (!champ || !champ->placementBonusApplied) return;
+        champ->stats.physicalResist -= champ->placementBonusArmor;
+        champ->stats.magicResist -= champ->placementBonusMagicResist;
+        champ->stats.attackSpeed -= champ->placementBonusAttackSpeed;
+        champ->stats.range -= champ->placementBonusRange;
+        champ->placementBonusApplied = false;
+        champ->placementBonusArmor = 0.0f;
+        champ->placementBonusMagicResist = 0.0f;
+        champ->placementBonusAttackSpeed = 0.0f;
+        champ->placementBonusRange = 0.0f;
+        champ->placementBonusLabel.clear();
+    }
+
+    void ApplyPlacementBonus(const std::shared_ptr<Champion> &champ, int gx, int gy) {
+        if (!champ) return;
+        ClearPlacementBonus(champ);
+        std::vector<std::string> labels;
+        if (IsFrontlineCell(gx, gy)) {
+            champ->placementBonusArmor += 20.0f;
+            champ->placementBonusMagicResist += 20.0f;
+            labels.push_back("Frontline +20 Armor/MR");
+        }
+        if (IsBacklineCell(gx, gy)) {
+            champ->placementBonusAttackSpeed += 0.15f;
+            labels.push_back("Backline +0.15 AS");
+        }
+        if (IsCornerCell(gx, gy)) {
+            champ->placementBonusRange += 0.5f;
+            labels.push_back("Corner +0.5 Range");
+        }
+        champ->stats.physicalResist += champ->placementBonusArmor;
+        champ->stats.magicResist += champ->placementBonusMagicResist;
+        champ->stats.attackSpeed += champ->placementBonusAttackSpeed;
+        champ->stats.range += champ->placementBonusRange;
+        champ->placementBonusApplied = !labels.empty();
+        for (size_t i = 0; i < labels.size(); ++i) {
+            if (i > 0) champ->placementBonusLabel += " | ";
+            champ->placementBonusLabel += labels[i];
+        }
+    }
+
+    void ApplyCreepRole(const std::shared_ptr<Creep> &creep, const std::string &creepName, int slot) {
+        if (!creep) return;
+        if (creepName == "Boss") {
+            creep->role = "Shielded Boss";
+            creep->shield = creep->stats.maxHp * 0.45f;
+            creep->maxShield = creep->shield;
+            creep->stats.physicalResist += 35.0f;
+            creep->stats.magicResist += 35.0f;
+            return;
+        }
+        if (creepName == "Spider" || creepName == "Goblin" || creepName == "Warg") {
+            creep->role = "Fast Runner";
+            creep->speed *= 1.45f;
+            creep->stats.hp *= 0.75f;
+            creep->stats.maxHp *= 0.75f;
+        } else if (creepName == "Slime" || creepName == "Brute" || creepName == "Troll" || creepName == "Golem") {
+            creep->role = "Tank";
+            creep->speed *= 0.78f;
+            creep->stats.hp *= 1.45f;
+            creep->stats.maxHp *= 1.45f;
+            creep->stats.physicalResist += 25.0f;
+            creep->stats.magicResist += 15.0f;
+        } else if (creepName == "Archer" || creepName == "Elemental" || creepName == "Phantom") {
+            creep->role = "Ranged";
+            creep->aggroDetectionRadius += 45.0f;
+            creep->aggroAttackRange += 70.0f;
+            creep->aggroDamage += 8;
+            creep->stats.magicPower += 20.0f;
+        } else if (slot % 7 == 4) {
+            creep->role = "Splitter";
+            creep->speed *= 1.1f;
+            creep->stats.hp *= 0.9f;
+            creep->stats.maxHp *= 0.9f;
+            creep->goldReward += 1;
+        } else {
+            creep->role = "Normal";
+        }
+    }
+
+    int DealDamageToCreep(const std::shared_ptr<Creep> &creep, int damage) {
+        if (!creep || damage <= 0) return 0;
+        int remaining = damage;
+        if (creep->shield > 0.0f) {
+            float blocked = fminf(creep->shield, (float)remaining);
+            creep->shield -= blocked;
+            remaining -= (int)blocked;
+        }
+        float before = creep->stats.hp;
+        if (remaining > 0) creep->stats.hp -= (float)remaining;
+        return (int)fmaxf(0.0f, before - creep->stats.hp);
+    }
+
+    void SpawnSplitterChildren(const std::shared_ptr<Creep> &parent) {
+        if (!parent || parent->role != "Splitter") return;
+        for (int i = 0; i < 2; ++i) {
+            auto child = std::make_shared<Goblin>(GetCreepIcon("Goblin"));
+            child->role = "Splitling";
+            child->stats.hp = fmaxf(80.0f, parent->stats.maxHp * 0.22f);
+            child->stats.maxHp = child->stats.hp;
+            child->speed = parent->speed * 1.25f;
+            child->goldReward = 0;
+            child->damageToPlayer = 1;
+            child->waypoints = parent->waypoints;
+            child->currentWaypoint = parent->currentWaypoint;
+            child->position = {parent->position.x + (i == 0 ? -14.0f : 14.0f), parent->position.y};
+            enemies.push_back(child);
+        }
+    }
+
+    Creep* FindChampionAttackTarget(Champion *champ, float *outDistance = nullptr) {
+        if (!champ || champ->components.empty()) return nullptr;
+        auto tc = dynamic_cast<TransformComponent*>(champ->components[0].get());
+        if (!tc) return nullptr;
+        float bestDist = champ->stats.range * TILE_SIZE + 12.0f;
+        Creep *best = nullptr;
+        for (auto &enemy : enemies) {
+            if (!enemy || !enemy->isAlive) continue;
+            float d = Vector2Distance(tc->position, enemy->position);
+            if (d <= bestDist) {
+                bestDist = d;
+                best = enemy.get();
+            }
+        }
+        if (outDistance) *outDistance = bestDist;
+        return best;
+    }
+
+    void DrawTargetingDebug(int startX, int startY) {
+        Champion *champ = selectedChamp;
+        bool onBoard = false;
+        for (auto &c : board) if (c.get() == champ) { onBoard = true; break; }
+        if (!champ || !onBoard || champ->components.empty()) return;
+        auto tc = dynamic_cast<TransformComponent*>(champ->components[0].get());
+        if (!tc) return;
+        Vector2 champPos = {startX + tc->position.x, startY + tc->position.y};
+        float rangePx = champ->stats.range * TILE_SIZE + 12.0f;
+        Creep *target = FindChampionAttackTarget(champ);
+        Color ring = target ? Fade(GREEN, 0.45f) : Fade(RED, 0.35f);
+        DrawCircleLines((int)champPos.x, (int)champPos.y, rangePx, ring);
+        if (target) {
+            Vector2 targetPos = {startX + target->position.x, startY + target->position.y};
+            DrawLineEx(champPos, targetPos, 3.0f, Fade(LIME, 0.85f));
+            DrawCircleV(targetPos, 24.0f, Fade(LIME, 0.18f));
+            DrawText("target", (int)targetPos.x - 18, (int)targetPos.y - 48, 12, LIME);
+        } else {
+            DrawText("no target in range", (int)champPos.x - 48, (int)champPos.y - 62, 12, RED);
+        }
+        for (auto &creep : enemies) {
+            if (!creep || creep->aggroTarget != champ) continue;
+            Vector2 creepPos = {startX + creep->position.x, startY + creep->position.y};
+            DrawLineEx(creepPos, champPos, 2.0f, Fade(RED, 0.75f));
+            DrawText("aggro", (int)creepPos.x - 16, (int)creepPos.y + 26, 11, RED);
+        }
+    }
+
+    void RemoveDeadBoardChampions() {
+        for (int i = (int)board.size() - 1; i >= 0; --i) {
+            auto &champ = board[i];
+            if (!champ || champ->isAlive) continue;
+            if (!champ->components.empty()) {
+                auto tc = dynamic_cast<TransformComponent*>(champ->components[0].get());
+                if (tc) {
+                    int gx = (int)(tc->position.x) / TILE_SIZE;
+                    int gy = (int)(tc->position.y) / TILE_SIZE;
+                    if (IsValidBoardCell(gx, gy)) boardOccupied[gy][gx] = false;
+                }
+            }
+            ClearPlacementBonus(champ);
+            for (auto &it : champ->items) {
+                Item copy = it;
+                copy.LoadIconFallback();
+                droppedItems.push_back(copy);
+            }
+            if (selectedChamp == champ.get()) selectedChamp = nullptr;
+            board.erase(board.begin() + i);
+        }
+    }
+
+    void ClearCombatArtifacts() {
+        projectiles.clear();
+        enemies.clear();
+        bloodEffects.clear();
+        deathEffects.clear();
+        impactEffects.clear();
+        damagePopups.clear();
+        screenShakeTimer = 0.0f;
+        screenShakeDuration = 0.0f;
+        screenShakeMagnitude = 0.0f;
+        for (auto &champ : board) {
+            if (!champ) continue;
+            champ->hitByCreep = false;
+            champ->hitFlashTimer = 0.0f;
+        }
+    }
+
+    void EndCombatRound() {
+        RemoveDeadBoardChampions();
+        ClearCombatArtifacts();
+        phase = GamePhase::PREPARATION_PHASE;
+        waveNumber++;
+        creepsToSpawn = 10 + (waveNumber - 1) * 2;
+        // Award round completion gold: 5 base + 0-5 bonus, plus interest (max 5g per 10g saved)
+        int baseGold = 5;
+        int bonusGold = rand() % 6; // 0-5 extra gold
+        lastInterestAwarded = std::min(5, shop.gold / 10);
+        int totalReward = baseGold + bonusGold + lastInterestAwarded;
+        shop.gold += totalReward;
+        shop.Reroll(currentShop, playerLevel);
+        creepsSpawned = 0;
+        spawnTimer = 0.0f;
+    }
+
+    int FirstTraitThreshold(Trait t) const {
+        switch (t) {
+            case Trait::IONIA:
+            case Trait::WARRIOR:
+            case Trait::MAGE:
+            case Trait::FORTUNE:
+                return 3;
+            default:
+                return 2;
+        }
+    }
+
+    std::string TraitName(Trait t) const {
+        switch (t) {
+            case Trait::IONIA: return "IONIA";
+            case Trait::TANK: return "TANK";
+            case Trait::MAGE: return "MAGE";
+            case Trait::RANGER: return "RANGER";
+            case Trait::WARRIOR: return "WARRIOR";
+            case Trait::ASSASSIN: return "ASSASSIN";
+            case Trait::BRUISER: return "BRUISER";
+            case Trait::SORCERER: return "SORCERER";
+            case Trait::MYSTIC: return "MYSTIC";
+            case Trait::DIVINE: return "DIVINE";
+            case Trait::SHADOW: return "SHADOW";
+            case Trait::FORTUNE: return "FORTUNE";
+            case Trait::REBEL: return "REBEL";
+            case Trait::INVOKER: return "INVOKER";
+            case Trait::SHAPESHIFTER: return "SHIFTER";
+            case Trait::BEAST: return "BEAST";
+            case Trait::DRAGON: return "DRAGON";
+            case Trait::FAE: return "FAE";
+            case Trait::DARKSTAR: return "DARKSTAR";
+            case Trait::TECH: return "TECH";
+        }
+        return "TRAIT";
+    }
+
+    std::string ShopTraitCompletion(const Champion *candidate) const {
+        if (!candidate) return "";
+        std::map<Trait, int> counts;
+        for (auto &c : board) for (auto t : c->traits) counts[t]++;
+        for (auto t : candidate->traits) {
+            int threshold = FirstTraitThreshold(t);
+            int current = counts[t];
+            if (current == threshold - 1) {
+                return TraitName(t) + " " + std::to_string(threshold) + "/" + std::to_string(threshold);
+            }
+        }
+        return "";
+    }
+
+    void DrawHeartIcon(Vector2 pos, float size, Color color) const {
+        DrawCircleV({pos.x - size * 0.22f, pos.y - size * 0.12f}, size * 0.26f, color);
+        DrawCircleV({pos.x + size * 0.22f, pos.y - size * 0.12f}, size * 0.26f, color);
+        DrawTriangle({pos.x - size * 0.48f, pos.y}, {pos.x + size * 0.48f, pos.y}, {pos.x, pos.y + size * 0.55f}, color);
     }
 
     // Count champions across bench and board by name and star level
@@ -99,6 +549,7 @@ private:
 
     // Remove a champion from bench or board
     void RemoveChampionInstance(const std::shared_ptr<Champion> &ch) {
+        ClearPlacementBonus(ch);
         // try bench
         auto itb = std::find(bench.begin(), bench.end(), ch);
         if (itb != bench.end()) { bench.erase(itb); return; }
@@ -113,6 +564,10 @@ private:
                     if (IsValidBoardCell(gx, gy)) boardOccupied[gy][gx] = false;
                 }
             }
+            // Return equipped items to droppedItems
+            for (auto &it : (*itc)->items) {
+                Item copy = it; copy.LoadIconFallback(); droppedItems.push_back(copy);
+            }
             board.erase(itc);
             return;
         }
@@ -126,6 +581,17 @@ private:
 
             // We'll keep the first collected champion as the upgrade base (preferably a board champ)
             auto base = victims[0];
+            bool baseWasPlaced = base->placementBonusApplied;
+            int baseGx = -1;
+            int baseGy = -1;
+            if (baseWasPlaced && !base->components.empty()) {
+                auto tc = dynamic_cast<TransformComponent*>(base->components[0].get());
+                if (tc) {
+                    baseGx = (int)(tc->position.x) / TILE_SIZE;
+                    baseGy = (int)(tc->position.y) / TILE_SIZE;
+                }
+                ClearPlacementBonus(base);
+            }
             // Remove the other victims
             for (size_t i = 1; i < victims.size(); ++i) {
                 RemoveChampionInstance(victims[i]);
@@ -136,6 +602,7 @@ private:
             base->stats.ad *= 2.0f;
             base->stats.hp *= 2.0f;
             base->stats.maxHp *= 2.0f; // also scale maxHp so health bars remain consistent
+            if (baseWasPlaced && IsValidBoardCell(baseGx, baseGy)) ApplyPlacementBonus(base, baseGx, baseGy);
 
             std::cout << "Merged 3 x " << name << " -> " << base->name << " (star " << base->starLevel << ")\n";
 
@@ -155,7 +622,7 @@ private:
 
 public:
     Game() {
-        InitWindow(1280, 720, "TFT-TD Raylib Edition");
+        InitWindow(1580, 720, "TFT-TD Raylib Edition");
         SetTargetFPS(60);
         // Seed RNG so initial shop isn't identical each run
         srand((unsigned)time(nullptr));
@@ -205,6 +672,23 @@ public:
     champFactory.emplace("Kayle", []() -> Champion* { return new Kayle(); });
     champFactory.emplace("Lillia", []() -> Champion* { return new Lillia(); });
     champFactory.emplace("Samira", []() -> Champion* { return new Samira(); });
+        // Build the shop pool from one catalog-style list so costs/prototypes stay in sync.
+        shop.pool.clear();
+        RegisterChampion<Ashe>("Ashe", 1); RegisterChampion<Garen>("Garen", 1); RegisterChampion<Annie>("Annie", 1);
+        RegisterChampion<Nidalee>("Nidalee", 1); RegisterChampion<Olaf>("Olaf", 1); RegisterChampion<Warwick>("Warwick", 1);
+        RegisterChampion<Maokai>("Maokai", 1); RegisterChampion<Kassadin>("Kassadin", 1); RegisterChampion<TwistedFate>("TwistedFate", 1);
+        RegisterChampion<Vi>("Vi", 1); RegisterChampion<Tristana>("Tristana", 1); RegisterChampion<Ziggs>("Ziggs", 1);
+        RegisterChampion<Caitlyn>("Caitlyn", 2); RegisterChampion<Irelia>("Irelia", 2); RegisterChampion<Lux>("Lux", 2);
+        RegisterChampion<Leona>("Leona", 2); RegisterChampion<Vayne>("Vayne", 2); RegisterChampion<Ezreal>("Ezreal", 2);
+        RegisterChampion<Sona>("Sona", 2); RegisterChampion<KhaZix>("KhaZix", 2); RegisterChampion<Gangplank>("Gangplank", 2);
+        RegisterChampion<Shyvana>("Shyvana", 2);
+        RegisterChampion<Sett>("Sett", 3); RegisterChampion<Diana>("Diana", 3); RegisterChampion<Jinx>("Jinx", 3);
+        RegisterChampion<Morgana>("Morgana", 3); RegisterChampion<Riven>("Riven", 3); RegisterChampion<Katarina>("Katarina", 3);
+        RegisterChampion<Nocturne>("Nocturne", 3); RegisterChampion<Veigar>("Veigar", 3);
+        RegisterChampion<Zed>("Zed", 4); RegisterChampion<Yasuo>("Yasuo", 4); RegisterChampion<Draven>("Draven", 4);
+        RegisterChampion<Thresh>("Thresh", 4); RegisterChampion<Ahri>("Ahri", 4); RegisterChampion<Jax>("Jax", 4);
+        RegisterChampion<AurelionSol>("AurelionSol", 5); RegisterChampion<Kayle>("Kayle", 5);
+        RegisterChampion<Lillia>("Lillia", 5); RegisterChampion<Samira>("Samira", 5);
         // Load prototype champion icons after window is ready
         for (auto &item : shop.pool) {
             if (item.champion) item.champion->LoadIcon();
@@ -247,6 +731,7 @@ public:
             bossTexture = LoadTextureFromImage(img);
             UnloadImage(img);
         }
+        LoadCreepIcons();
         // load slash texture (for melee visual); placeholder if missing
         slashTexture = LoadTexture("assets/slash.png");
         if (slashTexture.id == 0) {
@@ -255,24 +740,31 @@ public:
             UnloadImage(img);
         }
 
+        // Map A: zig-zag serpentine path across the board
         pathLayouts = {
-            {{0, 2}, {1, 2}, {2, 2}, {3, 2}, {4, 2}, {4, 3}, {5, 3}, {6, 3}, {7, 3}, {8, 3}, {9, 3}, {10, 3}, {11, 3}},
+            // Map A (zig-zag): (0,2)->(1,2)->(1,1)->(2,1)->(2,2)->(3,2)->(3,1)->... to right edge
+            {{0,2},{1,2},{1,1},{2,1},{2,2},{3,2},{3,1},{4,1},{4,2},{5,2},{5,1},{6,1},{6,2},{7,2},{7,1},{8,1},{8,2},{9,2},{9,1},{10,1},{10,2},{11,2}},
+            // Map B and C: keep original patterns (slightly winding)
             {{0, 1}, {1, 1}, {2, 1}, {3, 1}, {3, 2}, {3, 3}, {4, 3}, {5, 3}, {6, 3}, {7, 3}, {8, 3}, {9, 3}, {10, 4}, {11, 4}},
             {{0, 4}, {1, 4}, {2, 4}, {3, 4}, {4, 4}, {5, 4}, {5, 3}, {5, 2}, {6, 2}, {7, 2}, {8, 2}, {9, 2}, {10, 2}, {11, 2}}
         };
+        // Obstacles: trees and rocks where champions cannot be placed
         obstacleLayouts = {
-            {{1, 1}, {2, 1}, {5, 1}, {8, 1}, {10, 1}, {1, 4}, {3, 4}, {6, 4}, {9, 4}},
-            {{1, 0}, {4, 0}, {7, 0}, {10, 0}, {2, 4}, {5, 4}, {8, 4}, {11, 4}},
+            {{0,0},{1,0},{2,0},{3,0},{5,0},{7,0},{9,0},{11,0},{2,3},{5,4},{8,4}},
+            {{1,0}, {4, 0}, {7, 0}, {10, 0}, {2, 4}, {5, 4}, {8, 4}, {11, 4}},
             {{1, 0}, {3, 0}, {6, 0}, {9, 0}, {11, 0}, {1, 3}, {4, 3}, {7, 3}, {10, 3}}
         };
         mapNames = {"Map A", "Map B", "Map C"};
         SetMapLayout(0);
+
+        // initialize item pool from base components/recipes
+        globalItemPool = GetBaseComponentPool();
     }
 
     Rectangle GetBoardCellRect(int gx, int gy) const {
-        int startX = (1280 - (GRID_WIDTH * TILE_SIZE)) / 2;
+        int startX = (1580 - (GRID_WIDTH * TILE_SIZE)) / 2;
         int startY = 190;
-        return {(float)(startX + gx * TILE_SIZE), (float)(startY + gy * TILE_SIZE), (float)TILE_SIZE, (float)TILE_SIZE};
+        return {(float)(startX + gx * TILE_SIZE) + renderOffset.x, (float)(startY + gy * TILE_SIZE) + renderOffset.y, (float)TILE_SIZE, (float)TILE_SIZE};
     }
 
     Vector2 GetBoardCellCenter(int gx, int gy) const {
@@ -287,7 +779,7 @@ public:
 
     // Convert world pixel coordinates to the nearest board cell indices
     Vector2 WorldToBoard(const Vector2 &worldPos) const {
-        int startX = (1280 - (GRID_WIDTH * TILE_SIZE)) / 2;
+        int startX = (1580 - (GRID_WIDTH * TILE_SIZE)) / 2;
         int startY = 190;
         int gx = (int)((worldPos.x - startX) / TILE_SIZE);
         int gy = (int)((worldPos.y - startY) / TILE_SIZE);
@@ -300,6 +792,7 @@ public:
         pathCells = pathLayouts[mapIndex];
         obstacleCells = obstacleLayouts[mapIndex];
         boardOccupied.assign(GRID_HEIGHT, std::vector<bool>(GRID_WIDTH, false));
+        pathGrid.Build(pathCells);
         if (!pathCells.empty()) {
             pathStart = pathCells.front();
             pathEnd = pathCells.back();
@@ -310,10 +803,7 @@ public:
     }
 
     bool IsPathCell(int gx, int gy) const {
-        for (auto &p : pathCells) {
-            if ((int)p.x == gx && (int)p.y == gy) return true;
-        }
-        return false;
+        return pathGrid.IsPath(gx, gy);
     }
 
     bool IsObstacle(int gx, int gy) const {
@@ -328,20 +818,130 @@ public:
     }
 
     void HandleInput() {
+        // Quick recipe combine test: press 'C' to attempt combining first two dropped items
+        if (IsKeyPressed(KEY_C)) {
+            if (droppedItems.size() >= 2) {
+                std::vector<std::string> comps = { droppedItems[0].id, droppedItems[1].id };
+                Item result;
+                if (TryCombineComponents(comps, result)) {
+                    result.LoadIconFallback();
+                    // remove first two and push result
+                    droppedItems.erase(droppedItems.begin());
+                    droppedItems.erase(droppedItems.begin());
+                    droppedItems.insert(droppedItems.begin(), result);
+                    std::cout << "Combined items into: " << result.name << "\n";
+                } else {
+                    std::cout << "No recipe for the selected combination\n";
+                }
+            }
+        }
+        if (IsKeyPressed(KEY_P)) combatSpeedIndex = 0;
+        if (IsKeyPressed(KEY_ONE)) combatSpeedIndex = 1;
+        if (IsKeyPressed(KEY_TWO)) combatSpeedIndex = 2;
+        if (IsKeyPressed(KEY_THREE)) combatSpeedIndex = 3;
         Vector2 mousePos = GetMousePosition();
+        // Mouse wheel scroll for item panel
+        float wheel = GetMouseWheelMove();
+        if (wheel != 0.0f) {
+            itemPanelScroll -= wheel * 30.0f; // scroll step
+            if (itemPanelScroll < 0.0f) itemPanelScroll = 0.0f;
+        }
         //TraceLog(LOG_INFO, "Mouse Clicked at: %f, %f", mousePos.x, mousePos.y);
 
         if (IsMouseButtonPressed(MOUSE_LEFT_BUTTON)) {
-            if (CheckCollisionPointRec(mousePos, {1000, 620, 100, 40})) {
-                // Reroll costs 2 gold
+            // Check item panel clicks (right panel area)
+            int panelX = 1290;
+            int panelY = 150;
+            int panelW = ITEM_PANEL_WIDTH;
+            int panelH = 420; // fixed height area for items
+            if (mousePos.x >= panelX && mousePos.x <= panelX + panelW && mousePos.y >= panelY && mousePos.y <= panelY + panelH) {
+                // compute which item cell clicked
+                int relX = (int)mousePos.x - panelX;
+                int relY = (int)mousePos.y - panelY + (int)itemPanelScroll;
+                int cellW = ITEM_ICON_SIZE + ITEM_PANEL_PADDING;
+                int col = relX / cellW;
+                int row = relY / cellW;
+                int idx = row * ITEM_PANEL_COLS + col;
+                if (idx >= 0 && idx < (int)droppedItems.size()) {
+                    // Start dragging this item instead of instantly equipping
+                    draggingItem = droppedItems[idx];
+                    draggingItemOriginalIndex = idx;
+                    isDraggingItem = true;
+                    // remove from list while dragging (will be reinserted if drop cancels)
+                    droppedItems.erase(droppedItems.begin() + idx);
+                    return; // start drag
+                }
+            }
+        }
+        
+        // If mouse released and we were dragging an item, try to drop/equip it
+        if (isDraggingItem && IsMouseButtonReleased(MOUSE_LEFT_BUTTON)) {
+            bool placed = false;
+            // try equip to board champion under mouse (generous 44px radius)
+            for (auto &c : board) {
+                if (c->components.empty()) continue;
+                auto tc = dynamic_cast<TransformComponent*>(c->components[0].get()); if (!tc) continue;
+                Vector2 renderPos = { (float)((1580 - (GRID_WIDTH * TILE_SIZE)) / 2) + tc->position.x, 190 + tc->position.y };
+                if (CheckCollisionPointCircle(mousePos, renderPos, 44)) {
+                    if (c->EquipItem(draggingItem)) { placed = true; selectedChamp = c.get(); break; }
+                }
+            }
+            // try equip to bench champion under mouse
+            if (!placed) {
+                for (auto &b : bench) {
+                    if (b->components.empty()) continue;
+                    auto tc = dynamic_cast<TransformComponent*>(b->components[0].get()); if (!tc) continue;
+                    if (CheckCollisionPointCircle(mousePos, tc->position, benchSlotSize * 0.5f)) {
+                        if (b->EquipItem(draggingItem)) { placed = true; selectedChamp = b.get(); break; }
+                    }
+                }
+            }
+            // if still not placed, return to item list
+            if (!placed) {
+                if (draggingItemOriginalIndex >= 0 && draggingItemOriginalIndex <= (int)droppedItems.size())
+                    droppedItems.insert(droppedItems.begin() + draggingItemOriginalIndex, draggingItem);
+                else droppedItems.push_back(draggingItem);
+            }
+            isDraggingItem = false; draggingItemOriginalIndex = -1;
+            return;
+        }
+
+        // Left-click: buttons, shop purchases, bench dragging
+        if (IsMouseButtonPressed(MOUSE_LEFT_BUTTON)) {
+            // Champion info panel (left side) — click equipped item slot to unequip
+            {
+                const int infoPanelX = 10;
+                const int infoPanelY = 160;
+                const int infoPanelW = 260;
+                if (selectedChamp && mousePos.x >= infoPanelX && mousePos.x <= infoPanelX + infoPanelW
+                    && mousePos.y >= infoPanelY && mousePos.y <= infoPanelY + 420) {
+                    // Item slots start at y = infoPanelY + 220 (after stats section)
+                    int slotStartY = infoPanelY + 230;
+                    int slotSize = 52;
+                    int slotPad = 6;
+                    for (int si = 0; si < (int)selectedChamp->items.size(); ++si) {
+                        int sx = infoPanelX + 10 + si * (slotSize + slotPad);
+                        int sy = slotStartY;
+                        if (mousePos.x >= sx && mousePos.x <= sx + slotSize && mousePos.y >= sy && mousePos.y <= sy + slotSize) {
+                            // Unequip item and return to pool
+                            Item removed = selectedChamp->items[si];
+                            removed.LoadIconFallback();
+                            selectedChamp->RemoveItemAt(si);
+                            droppedItems.push_back(removed);
+                            return;
+                        }
+                    }
+                }
+            }
+            if (CheckCollisionPointRec(mousePos, {1000, (float)(shopStartY + 20), 120.0f, 40.0f})) {
                 if (shop.gold >= 2) {
                     shop.gold -= 2;
                     shop.Reroll(currentShop, playerLevel);
                 }
                 return;
             }
-            else if (CheckCollisionPointRec(mousePos, {1120, 620, 100, 40})) {
-                // Buy XP: spend 4 gold for +4 XP
+            // Buy XP button
+            else if (CheckCollisionPointRec(mousePos, {1130, (float)(shopStartY + 20), 120.0f, 40.0f})) {
                 if (shop.gold >= 4) {
                     shop.gold -= 4;
                     playerXP += 4;
@@ -352,80 +952,168 @@ public:
                 }
                 return;
             }
+            // Map prev button
             else if (CheckCollisionPointRec(mousePos, {20, 10, 80, 30})) {
                 SetMapLayout((mapIndex + pathLayouts.size() - 1) % pathLayouts.size());
                 return;
             }
+            // Map next button
             else if (CheckCollisionPointRec(mousePos, {110, 10, 80, 30})) {
                 SetMapLayout((mapIndex + 1) % pathLayouts.size());
                 return;
             }
-            else if (CheckCollisionPointRec(mousePos, {1000.0f, (float)(shopStartY + 70), 200.0f, 40.0f}) && phase == GamePhase::PREPARATION_PHASE) {
+            for (int si = 0; si < (int)combatSpeedLabels.size(); ++si) {
+                Rectangle speedBtn = {360.0f + si * 64.0f, 14.0f, 58.0f, 24.0f};
+                if (CheckCollisionPointRec(mousePos, speedBtn)) {
+                    combatSpeedIndex = si;
+                    return;
+                }
+            }
+            // Ready button
+            if (CheckCollisionPointRec(mousePos, {1000.0f, (float)(shopStartY + 70), 200.0f, 40.0f}) && phase == GamePhase::PREPARATION_PHASE) {
                 phase = GamePhase::COMBAT_PHASE;
                 enemies.clear();
                 creepsSpawned = 0;
                 spawnTimer = 0.0f;
-                // Reset hitByCreep flag on all board champions for the new combat round
                 for (auto& champ : board) {
                     champ->hitByCreep = false;
                 }
                 return;
             }
 
+            // Shop champion purchase
             for (size_t i = 0; i < currentShop.size(); i++) {
-                Rectangle itemRect = {(float)(shopStartX + i * shopItemSpacing), (float)shopStartY, (float)shopItemSize, (float)shopItemSize};
+                Rectangle itemRect = {(float)(shopStartX + i * shopItemSpacing), (float)(shopStartY + 10), (float)shopItemSize, 120.0f};
                 if (CheckCollisionPointRec(mousePos, itemRect)) {
                     if (bench.size() >= MAX_BENCH_SIZE) {
-                            return;
-                        } else {
-                            ShopItem tmp = currentShop[i];
-                            // Check gold first
-                            if (shop.gold < tmp.cost) return;
-                            Champion* newChamp = nullptr;
-                            // Clone the shop champion's stats
-                            if (tmp.champion) {
-                                newChamp = InstantiateChampionByName(tmp.name);
+                        return;
+                    } else {
+                        ShopItem tmp = currentShop[i];
+                        if (shop.gold < tmp.cost) return;
+                        Champion* newChamp = nullptr;
+                        if (tmp.champion) {
+                            newChamp = InstantiateChampionByName(tmp.name);
+                        }
+                        if (newChamp) {
+                            shop.gold -= tmp.cost;
+                            newChamp->components.push_back(std::make_unique<TransformComponent>(Vector2{(float)(benchStartX + bench.size() * benchSlotSpacing + benchSlotSize / 2), (float)(benchStartY + benchSlotSize / 2)}));
+                            bench.push_back(std::shared_ptr<Champion>(newChamp));
+                            std::cout << "Bought " << tmp.name << " and placed on bench (index: " << bench.size()-1 << ")\n";
+                            currentShop.erase(currentShop.begin() + i);
+                            TryMergeByName(tmp.name, 1);
+                            playerXP += 1;
+                            if (playerXP >= xpToNextLevel) {
+                                playerXP -= xpToNextLevel; playerLevel++; xpToNextLevel += 4;
+                                std::cout << "Leveled up to " << playerLevel << "!\n";
                             }
-                            if (newChamp) {
-                                // Deduct cost
-                                shop.gold -= tmp.cost;
-                                newChamp->components.push_back(std::make_unique<TransformComponent>(Vector2{(float)(benchStartX + bench.size() * benchSlotSpacing + benchSlotSize / 2), (float)(benchStartY + benchSlotSize / 2)}));
-                                bench.push_back(std::shared_ptr<Champion>(newChamp));
-                                std::cout << "Bought " << tmp.name << " and placed on bench (index: " << bench.size()-1 << ")\n";
-                                // remove bought item from current shop
-                                currentShop.erase(currentShop.begin() + i);
-                                // Try automatic merge after buy
-                                TryMergeByName(tmp.name, 1);
-                                // Gain small XP on buy (example)
-                                playerXP += 1;
-                                if (playerXP >= xpToNextLevel) {
-                                    playerXP -= xpToNextLevel; playerLevel++; xpToNextLevel += 4; // simple increment
-                                    std::cout << "Leveled up to " << playerLevel << "!\n";
-                                }
-                            }
+                        }
                         return;
                     }
                 }
             }
 
-                for (size_t i = 0; i < bench.size(); i++) {
+            // Bench champion drag start + select
+            for (size_t i = 0; i < bench.size(); i++) {
                 if (bench[i]->components.empty()) continue;
                 auto tc = dynamic_cast<TransformComponent*>(bench[i]->components[0].get());
                 if (!tc) continue;
                 if (CheckCollisionPointCircle(mousePos, tc->position, benchSlotSize * 0.5f)) {
+                    selectedChamp = bench[i].get();
                     draggingChamp = bench[i];
                     draggingBenchIndex = i;
                     break;
                 }
             }
+            // Click board champion to select
+            {
+                int bsX = (1580 - (GRID_WIDTH * TILE_SIZE)) / 2;
+                int bsY = 190;
+                for (auto &c : board) {
+                    if (c->components.empty()) continue;
+                    auto tc = dynamic_cast<TransformComponent*>(c->components[0].get()); if (!tc) continue;
+                    Vector2 rp = {(float)(bsX) + tc->position.x, (float)(bsY) + tc->position.y};
+                    if (CheckCollisionPointCircle(mousePos, rp, 36)) { selectedChamp = c.get(); break; }
+                }
+            }
         }
 
+        // Right-click: sell champion under mouse (bench or board) for 50% of cost
+        if (IsMouseButtonPressed(MOUSE_RIGHT_BUTTON)) {
+            // Check bench champions first
+            for (size_t i = 0; i < bench.size(); ++i) {
+                if (bench[i]->components.empty()) continue;
+                auto tc = dynamic_cast<TransformComponent*>(bench[i]->components[0].get());
+                if (!tc) continue;
+                if (CheckCollisionPointCircle(mousePos, tc->position, benchSlotSize * 0.5f)) {
+                    int refund = (int)ceilf(bench[i]->cost * 0.5f);
+                    shop.gold += refund;
+                    // Return equipped items to pool
+                    for (auto &it : bench[i]->items) { Item copy = it; copy.LoadIconFallback(); droppedItems.push_back(copy); }
+                    if (selectedChamp == bench[i].get()) selectedChamp = nullptr;
+                    std::cout << "Sold " << bench[i]->name << " from bench for " << refund << " gold\n";
+                    bench.erase(bench.begin() + i);
+                    return;
+                }
+            }
+
+            // Check board champions
+            for (size_t i = 0; i < board.size(); ++i) {
+                if (board[i]->components.empty()) continue;
+                auto tc = dynamic_cast<TransformComponent*>(board[i]->components[0].get());
+                if (!tc) continue;
+                if (CheckCollisionPointCircle(mousePos, tc->position, TILE_SIZE * 0.5f)) {
+                    int refund = (int)ceilf(board[i]->cost * 0.5f);
+                    shop.gold += refund;
+                    ClearPlacementBonus(board[i]);
+                    // Return equipped items to pool
+                    for (auto &it : board[i]->items) { Item copy = it; copy.LoadIconFallback(); droppedItems.push_back(copy); }
+                    if (selectedChamp == board[i].get()) selectedChamp = nullptr;
+                    // mark board cell free
+                    int gx = (int)(tc->position.x) / TILE_SIZE;
+                    int gy = (int)(tc->position.y) / TILE_SIZE;
+                    if (IsValidBoardCell(gx, gy)) boardOccupied[gy][gx] = false;
+                    std::cout << "Sold " << board[i]->name << " from board for " << refund << " gold\n";
+                    board.erase(board.begin() + i);
+                    return;
+                }
+            }
+            
+            // If no direct champion circle matched, try selling by board cell under mouse
+            int startX = (1580 - (GRID_WIDTH * TILE_SIZE)) / 2;
+            int startY = 190;
+            int localX = (int)mousePos.x - startX;
+            int localY = (int)mousePos.y - startY;
+            int cellGX = localX / TILE_SIZE;
+            int cellGY = localY / TILE_SIZE;
+            if (IsValidBoardCell(cellGX, cellGY) && boardOccupied[cellGY][cellGX]) {
+                // find the champion occupying that cell
+                for (size_t i = 0; i < board.size(); ++i) {
+                    if (board[i]->components.empty()) continue;
+                    auto tc = dynamic_cast<TransformComponent*>(board[i]->components[0].get());
+                    if (!tc) continue;
+                    int gx = (int)(tc->position.x) / TILE_SIZE;
+                    int gy = (int)(tc->position.y) / TILE_SIZE;
+                    if (gx == cellGX && gy == cellGY) {
+                        int refund = (int)ceilf(board[i]->cost * 0.5f);
+                        shop.gold += refund;
+                        ClearPlacementBonus(board[i]);
+                        for (auto &it : board[i]->items) { Item copy = it; copy.LoadIconFallback(); droppedItems.push_back(copy); }
+                        if (selectedChamp == board[i].get()) selectedChamp = nullptr;
+                        boardOccupied[gy][gx] = false;
+                        std::cout << "Sold " << board[i]->name << " from board (cell) for " << refund << " gold\n";
+                        board.erase(board.begin() + i);
+                        return;
+                    }
+                }
+            }
+
+        }
         if (draggingChamp && IsMouseButtonDown(MOUSE_LEFT_BUTTON)) {
             if (!draggingChamp->components.empty()) {
                 auto tc = dynamic_cast<TransformComponent*>(draggingChamp->components[0].get());
                 if (tc) {
                     // Snap to nearest grid cell center
-                    int startX = (1280 - (GRID_WIDTH * TILE_SIZE)) / 2;
+                    int startX = (1580 - (GRID_WIDTH * TILE_SIZE)) / 2;
                     int startY = 190;
                     int localX = (int)mousePos.x - startX;
                     int localY = (int)mousePos.y - startY;
@@ -442,7 +1130,7 @@ public:
         }
 
         if (IsMouseButtonReleased(MOUSE_LEFT_BUTTON) && draggingChamp) {
-            int startX = (1280 - (GRID_WIDTH * TILE_SIZE)) / 2;
+            int startX = (1580 - (GRID_WIDTH * TILE_SIZE)) / 2;
             int startY = 190;
 
             int localX = mousePos.x - startX;
@@ -463,6 +1151,7 @@ public:
                     }
                     board.push_back(draggingChamp);
                     bench.erase(bench.begin() + draggingBenchIndex);
+                    ApplyPlacementBonus(draggingChamp, gx, gy);
                         // After placing on board, try merge at the new star level
                         TryMergeByName(draggingChamp->name, draggingChamp->starLevel);
                 }
@@ -470,6 +1159,28 @@ public:
 
             draggingChamp = nullptr;
             draggingBenchIndex = -1;
+        }
+
+        // Hover: update selectedChamp when mouse is over a champion (board or bench)
+        // Only update when not dragging anything so the panel stays stable
+        if (!draggingChamp && !isDraggingItem) {
+            Champion* hovered = nullptr;
+            int bsX = (1580 - (GRID_WIDTH * TILE_SIZE)) / 2;
+            int bsY = 190;
+            for (auto &c : board) {
+                if (c->components.empty()) continue;
+                auto tc = dynamic_cast<TransformComponent*>(c->components[0].get()); if (!tc) continue;
+                Vector2 rp = {(float)(bsX) + tc->position.x, (float)(bsY) + tc->position.y};
+                if (CheckCollisionPointCircle(mousePos, rp, 40)) { hovered = c.get(); break; }
+            }
+            if (!hovered) {
+                for (auto &b : bench) {
+                    if (b->components.empty()) continue;
+                    auto tc = dynamic_cast<TransformComponent*>(b->components[0].get()); if (!tc) continue;
+                    if (CheckCollisionPointCircle(mousePos, tc->position, benchSlotSize * 0.5f)) { hovered = b.get(); break; }
+                }
+            }
+            if (hovered) selectedChamp = hovered;
         }
     }
 
@@ -493,71 +1204,59 @@ public:
     }
 
     // Helper: Check for champions near creep (for aggro detection)
-    // Priority order: 1) TANK 2) WARRIOR/BRUISER with highest HP% 3) nearest
+    // Use a scoring function that blends distance, HP%, and trait-based modifiers.
     Champion* FindNearestChampionToCreep(Creep* creep, float maxDist) {
         if (!creep) return nullptr;
-        
-        // First pass: look for TANK champions within range
-        Champion* tankTarget = nullptr;
-        float tankDist = maxDist;
-        for (auto& champ : board) {
-            if (!champ || !champ->isAlive || champ->components.empty()) continue;
-            auto tc = dynamic_cast<TransformComponent*>(champ->components[0].get());
+
+        Champion* best = nullptr;
+        float bestScore = -FLT_MAX;
+
+        // Basic parameters for scoring
+    const float distanceWeight = SCORING_DISTANCE_WEIGHT;
+    const float hpPctWeight = SCORING_HP_PCT_WEIGHT;
+    const float tankPenalty = SCORING_TANK_PENALTY;
+    const float tankBonus = SCORING_TANK_BONUS;
+
+        // Determine if this creep has a lowHP preference (assassin-like) by inspecting its name
+        bool prefersLowHp = false;
+        std::string lname = creep->name;
+        if (lname.find("Bandit") != std::string::npos || lname.find("Phantom") != std::string::npos || lname.find("Goblin") != std::string::npos) prefersLowHp = true;
+
+        for (auto& champPtr : board) {
+            if (!champPtr || !champPtr->isAlive || champPtr->components.empty()) continue;
+            auto tc = dynamic_cast<TransformComponent*>(champPtr->components[0].get());
             if (!tc) continue;
             float d = Vector2Distance(creep->position, tc->position);
-            if (d < maxDist) {
-                bool isTank = false;
-                for (auto t : champ->traits) {
-                    if (t == Trait::TANK) { isTank = true; break; }
-                }
-                if (isTank && d < tankDist) {
-                    tankDist = d;
-                    tankTarget = champ.get();
-                }
+            if (d > maxDist) continue;
+
+            // distance score: smaller distance -> higher score
+            float distScore = (maxDist - d) / maxDist; // normalized 0..1
+
+            // hp% score: lower hp% yields higher score if creep prefers low hp, otherwise higher hp% may be prioritized
+            float hpPct = (champPtr->stats.maxHp > 0) ? champPtr->stats.hp / champPtr->stats.maxHp : 1.0f;
+            float hpScore = prefersLowHp ? (1.0f - hpPct) : hpPct; // 0..1
+
+            // Trait modifiers
+            float traitMod = 0.0f;
+            for (auto t : champPtr->traits) {
+                if (t == Trait::TANK) traitMod += tankPenalty; // generally avoid tanks
+                if (t == Trait::WARRIOR || t == Trait::BRUISER) traitMod += SCORING_BRUISER_BONUS; // slight preference for bruisers
+                if (t == Trait::MAGE) traitMod += SCORING_MAGE_PENALTY; // ranged casters slightly less priority for some melee creeps
             }
-        }
-        if (tankTarget) return tankTarget;
-        
-        // Second pass: look for WARRIOR or BRUISER - attack highest HP% among them
-        Champion* toughTarget = nullptr;
-        float highestHpPct = -1.0f;
-        float toughDist = maxDist;
-        for (auto& champ : board) {
-            if (!champ || !champ->isAlive || champ->components.empty()) continue;
-            auto tc = dynamic_cast<TransformComponent*>(champ->components[0].get());
-            if (!tc) continue;
-            float d = Vector2Distance(creep->position, tc->position);
-            if (d < maxDist) {
-                bool isTough = false;
-                for (auto t : champ->traits) {
-                    if (t == Trait::WARRIOR || t == Trait::BRUISER) { isTough = true; break; }
-                }
-                if (isTough) {
-                    float hpPct = (champ->stats.maxHp > 0) ? champ->stats.hp / champ->stats.maxHp : 0.0f;
-                    if (hpPct > highestHpPct || (hpPct == highestHpPct && d < toughDist)) {
-                        highestHpPct = hpPct;
-                        toughDist = d;
-                        toughTarget = champ.get();
-                    }
-                }
+
+            // Compose final score
+                float score = distanceWeight * distScore + hpPctWeight * hpScore + traitMod;
+
+            // If creep is explicitly a heavy hitter (e.g., Brute, Troll, Dragon), favor tanks (override penalty)
+            if (creep->name.find("Brute") != std::string::npos || creep->name.find("Dragon") != std::string::npos || creep->name.find("Golem") != std::string::npos) {
+                // give tanks a positive bias for these large creeps
+                if (std::find(champPtr->traits.begin(), champPtr->traits.end(), Trait::TANK) != champPtr->traits.end()) score += tankBonus;
             }
+
+            if (score > bestScore) { bestScore = score; best = champPtr.get(); }
         }
-        if (toughTarget) return toughTarget;
-        
-        // Third pass: nearest champion (standard behavior)
-        Champion* nearest = nullptr;
-        float bestDist = maxDist;
-        for (auto& champ : board) {
-            if (!champ || !champ->isAlive || champ->components.empty()) continue;
-            auto tc = dynamic_cast<TransformComponent*>(champ->components[0].get());
-            if (!tc) continue;
-            float d = Vector2Distance(creep->position, tc->position);
-            if (d < bestDist) {
-                bestDist = d;
-                nearest = champ.get();
-            }
-        }
-        return nearest;
+
+        return best;
     }
 
     // Helper: Get a unique color for a champion's ultimate projectile
@@ -594,55 +1293,33 @@ public:
         spawnTimer += dt;
 
         if (creepsSpawned < creepsToSpawn && spawnTimer >= spawnInterval) {
-            //Load creep data from layout
-            CreepType type = (creepsSpawned % 10 == 9) ? CreepType::BOSS : CreepType::NORMAL;
-            Texture2D icon = (type == CreepType::NORMAL) ? wolfTexture : bossTexture;
-            std::shared_ptr<Creep> creep = nullptr;
-            if (type == CreepType::NORMAL) {
-                int pick = rand() % 15; // pick among 15 normal creep types
-                switch (pick) {
-                    case 0: creep = std::make_shared<Wolf>(icon); break;
-                    case 1: creep = std::make_shared<Spider>(icon); break;
-                    case 2: creep = std::make_shared<Slime>(icon); break;
-                    case 3: creep = std::make_shared<Skeleton>(icon); break;
-                    case 4: creep = std::make_shared<Brute>(icon); break;
-                    case 5: creep = std::make_shared<ArcherCreep>(icon); break;
-                    case 6: creep = std::make_shared<Goblin>(icon); break;
-                    case 7: creep = std::make_shared<Orc>(icon); break;
-                    case 8: creep = std::make_shared<Troll>(icon); break;
-                    case 9: creep = std::make_shared<Elemental>(icon); break;
-                    case 10: creep = std::make_shared<Phantom>(icon); break;
-                    case 11: creep = std::make_shared<Bandit>(icon); break;
-                    case 12: creep = std::make_shared<Warg>(icon); break;
-                    case 13: creep = std::make_shared<Dragon>(icon); break;
-                    default: creep = std::make_shared<Golem>(icon); break;
-                }
-            } else {
-                // Boss alternatives
-                if ((rand() % 2) == 0) {
-                    Stats bossStats = {1000.0f, 1000.0f, 50.0f, 0.0f, 1.0f, 0, 150, 0.7f, 0.0f, 100.0f, 100.0f};
-                    creep = std::make_shared<Creep>(bossStats, CreepType::BOSS, icon, 5, 5);
-                } else if ((rand() % 2) == 0) {
-                    creep = std::make_shared<Golem>(icon);
-                } else {
-                    creep = std::make_shared<Dragon>(icon);
-                }
-            }
-
-            if (creep && creep->icon.id == 0) {
-                // set the preloaded icon (clone texture data if necessary)
-                creep->icon = (type == CreepType::NORMAL) ? wolfTexture : bossTexture;
-            }
+            std::string creepName = CreepNameForWaveSlot(creepsSpawned);
+            std::shared_ptr<Creep> creep = CreateCreepByName(creepName);
 
                 // Apply per-wave scaling: increase hp and resist
             if (creep) {
+                // Apply a base +20% buff to key stats (hp/ad/resists) so monsters are tougher overall
+                const float baseBuff = DEFAULT_CREEP_BASE_BUFF;
+                creep->stats.hp *= baseBuff;
+                creep->stats.maxHp *= baseBuff;
+                creep->stats.ad *= baseBuff;
+                creep->stats.physicalResist *= baseBuff;
+                creep->stats.magicResist *= baseBuff;
+
+                // Per-round multiplicative scaling (hpPerWaveMultiplier controls per-round growth)
                 float hpScale = powf(hpPerWaveMultiplier, (float)(waveNumber - 1));
                 // apply an additional easy multiplier for wave 1
                 if (waveNumber == 1) hpScale *= initialWaveHpMultiplier;
                 creep->stats.hp *= hpScale;
                 creep->stats.maxHp *= hpScale;
+                // Also scale attack and resist along with HP growth
+                creep->stats.ad *= hpScale;
+                creep->stats.physicalResist *= hpScale;
+                creep->stats.magicResist *= hpScale;
+                // Keep legacy additive resist growth as well
                 creep->stats.physicalResist += resistPerWaveAdd * (waveNumber - 1);
                 creep->stats.magicResist += resistPerWaveAdd * (waveNumber - 1);
+                ApplyCreepRole(creep, creepName, creepsSpawned);
 
                 // Set waypoints based on path layout
                 Rectangle boardOriginCell = GetBoardCellRect(0, 0);
@@ -681,12 +1358,14 @@ public:
             }
         }
 
-        // Creep Aggro: detect nearby champions and attack them
+            // Creep Aggro: detect nearby champions and attack them
         for (auto& creep : enemies) {
             if (!creep->isAlive) continue;
-            // Dynamic scaling: attack speed = 0.5 + 0.1 * waveNumber, damage = 5 + 2 * waveNumber
-            creep->aggroAttackSpeed = 0.5f + 0.1f * (float)waveNumber;
-            creep->aggroDamage = 5 + 2 * waveNumber;
+            // Dynamic scaling: make attack speed scale with round: base multiplier + per-round increment
+            float roundAttackMultiplier = CREEP_ATTACK_MULTIPLIER_BASE + CREEP_ATTACK_MULTIPLIER_INC * (float)waveNumber;
+            creep->aggroAttackSpeed = DEFAULT_CREEP_AGGRO_ATTACK_SPEED * roundAttackMultiplier; // base attacks/sec scaled
+            // Damage also scales modestly per round to keep pace
+            creep->aggroDamage = (int)((5 + 2 * waveNumber) * (1.0f + 0.1f * (waveNumber - 1)));
             // If no aggro target, find nearest champion
             if (!creep->aggroTarget) {
                 Champion* nearest = FindNearestChampionToCreep(creep.get(), creep->aggroDetectionRadius);
@@ -737,7 +1416,12 @@ public:
                         champ->stats.hp -= damage;
                         int delta = (int)fmaxf(0.0f, before - champ->stats.hp);
                         if (delta > 0) {
-                            damagePopups.emplace_back(tc->position, delta, false);
+                                            damagePopups.emplace_back(tc->position, delta, false);
+                                            champ->hitFlashTimer = 0.16f;
+                                            StartScreenShake(4.0f, 0.18f);
+                                            // spawn a blood effect at champion position
+                                            BloodEffect be; be.pos = tc->position; be.life = 0.0f; be.duration = 0.6f; be.radius = fminf(18.0f, 4.0f + (float)delta * 0.5f);
+                                            bloodEffects.push_back(be);
                         }
                         if (champ->stats.hp <= 0) {
                             champ->isAlive = false;
@@ -749,17 +1433,33 @@ public:
         }
 
         // Attack logic (collect projectiles from attacks/ultimates)
+        // Passive HP regeneration for champions on board
+        for (auto &champ : board) {
+            if (!champ || !champ->isAlive) continue;
+            if (champ->components.empty()) continue;
+            auto tc = dynamic_cast<TransformComponent*>(champ->components[0].get());
+            if (!tc) continue;
+            float regenPerSec = 1.0f; // base regen
+            if (std::find(champ->traits.begin(), champ->traits.end(), Trait::TANK) != champ->traits.end()) regenPerSec += 2.0f;
+            if (std::find(champ->traits.begin(), champ->traits.end(), Trait::BRUISER) != champ->traits.end()) regenPerSec += 1.0f;
+            float beforeHp = champ->stats.hp;
+            champ->stats.hp = std::min(champ->stats.hp + regenPerSec * dt, champ->stats.maxHp);
+            int healed = (int)fmaxf(0.0f, champ->stats.hp - beforeHp);
+            if (healed > 0) {
+                damagePopups.emplace_back(tc->position, healed, true); // show green popup for heal
+            }
+        }
         for (auto& champ : board) {
             auto newFromAttack = champ->Attack(dt, enemies); // may return projectiles
             // initialize projectile spawn positions & velocities based on champion and targets
             for (auto &p : newFromAttack) {
                 // set spawn position to champion transform position
-                if (!champ->components.empty()) {
+                if (!p->isSlash && !champ->components.empty()) {
                     auto tc = dynamic_cast<TransformComponent*>(champ->components[0].get());
                     if (tc) p->position = tc->position;
                 }
                 // aim towards nearest creep if any; also set projectile rotation so slash sprites face target
-                if (!enemies.empty()) {
+                if (!p->isSlash && p->areaRadius <= 0.0f && !enemies.empty()) {
                     // find nearest creep
                     float bestD = FLT_MAX; std::shared_ptr<Creep> best = nullptr;
                     for (auto &e : enemies) if (e->isAlive) {
@@ -768,13 +1468,12 @@ public:
                     }
                     if (best) {
                         Vector2 dir = Vector2Normalize(Vector2Subtract(best->position, p->position));
-                        // if projectile is a moving shot, give it velocity
                         p->velocity = Vector2Scale(dir, 600.0f);
                         // set visual rotation toward target
                         p->rotation = atan2f(dir.y, dir.x);
                     }
                 }
-                std::cout << "Spawned attack projectile from " << champ->name << "\n";
+                p->projectileColor = GetChampionProjectileColor(champ->name);
                 projectiles.push_back(std::move(p));
             }
 
@@ -791,6 +1490,8 @@ public:
                     }
                     // Set champion-unique color on the ultimate projectile
                     p->projectileColor = GetChampionProjectileColor(champ->name);
+                    p->isUltimate = true;
+                    p->visualScale = 1.35f;
                     // behavior by AoE or single-target: if velocity is zero and areaRadius == 0 then aim at strongest creep
                     if (p->velocity.x == 0 && p->velocity.y == 0) {
                         if (!enemies.empty()) {
@@ -808,8 +1509,8 @@ public:
                     }
                         if (p->areaRadius > 0.0f) {
                             p->lifetime = 0.45f; // give brief lifetime for AoE blast visual
+                            p->maxLifetime = p->lifetime;
                         }
-                        std::cout << "Spawned ultimate projectile from " << champ->name << "\n";
                         projectiles.push_back(std::move(p));
                 }
             }
@@ -826,6 +1527,24 @@ public:
     // Update damage popups
     for (auto &dp : damagePopups) dp.life += dt;
     damagePopups.erase(std::remove_if(damagePopups.begin(), damagePopups.end(), [](const DamagePopup &d){ return d.life >= d.duration; }), damagePopups.end());
+
+    // Update blood effects
+    for (auto &b : bloodEffects) b.life += dt;
+    bloodEffects.erase(std::remove_if(bloodEffects.begin(), bloodEffects.end(), [](const BloodEffect &b){ return b.life >= b.duration; }), bloodEffects.end());
+
+    for (auto &d : deathEffects) d.life += dt;
+    deathEffects.erase(std::remove_if(deathEffects.begin(), deathEffects.end(), [](const DeathEffect &d){ return d.life >= d.duration; }), deathEffects.end());
+
+    for (auto &fx : impactEffects) fx.life += dt;
+    impactEffects.erase(std::remove_if(impactEffects.begin(), impactEffects.end(), [](const ImpactEffect &fx){ return fx.life >= fx.duration; }), impactEffects.end());
+
+    for (auto &champ : board) {
+        if (champ) champ->hitFlashTimer = fmaxf(0.0f, champ->hitFlashTimer - dt);
+    }
+    if (screenShakeTimer > 0.0f) {
+        screenShakeTimer = fmaxf(0.0f, screenShakeTimer - dt);
+        if (screenShakeTimer <= 0.0f) screenShakeMagnitude = 0.0f;
+    }
 
         // Resolve projectile collisions and AoE
         std::vector<int> projToRemove;
@@ -846,9 +1565,20 @@ public:
                     float d = Vector2Distance(champRenderPos, p->position);
                     if (d <= p->radius + 12.0f) {
                         float before = champ->stats.hp;
-                        champ->stats.hp -= p->damage;
+                        // scale damage based on champion traits
+                        float multiplier = 1.0f;
+                        if (std::find(champ->traits.begin(), champ->traits.end(), Trait::TANK) != champ->traits.end()) multiplier = 1.8f;
+                        else if (std::find(champ->traits.begin(), champ->traits.end(), Trait::BRUISER) != champ->traits.end() || std::find(champ->traits.begin(), champ->traits.end(), Trait::WARRIOR) != champ->traits.end()) multiplier = 1.5f;
+                        int applied = (int)ceilf((float)p->damage * multiplier);
+                        champ->stats.hp -= applied;
                         int delta = (int)fmaxf(0.0f, before - champ->stats.hp);
-                        if (delta > 0) damagePopups.emplace_back(champRenderPos, delta, false);
+                        if (delta > 0) {
+                            damagePopups.emplace_back(champRenderPos, delta, false);
+                            champ->hitFlashTimer = 0.16f;
+                            StartScreenShake(3.0f, 0.16f);
+                            BloodEffect be; be.pos = champRenderPos; be.life = 0.0f; be.duration = 0.5f; be.radius = fminf(16.0f, 4.0f + (float)delta * 0.4f);
+                            bloodEffects.push_back(be);
+                        }
                         if (champ->stats.hp <= 0) champ->isAlive = false;
                         projToRemove.push_back((int)pi);
                         break;
@@ -859,20 +1589,38 @@ public:
 
             // check lifetime expiry (champion projectiles hitting creeps)
             if (p->lifetime <= 0.0f) {
-                // apply AoE damage if any
-                if (p->areaRadius > 0.0f) {
-                    for (auto &e : enemies) {
-                        Vector2 epos = e->position;
-                        if (Vector2Distance(epos, p->position) <= p->areaRadius) {
-                            float before = e->stats.hp;
-                            e->stats.hp -= p->damage;
-                            int delta = (int)fmaxf(0.0f, before - e->stats.hp);
-                            // spawn a damage popup at the world position using effective delta
-                            if (delta > 0) damagePopups.emplace_back(epos, delta, p->isMagicDamage);
-                            if (p->applyFreeze) {
-                                e->statusEffects.push_back({StatusEffectType::Stun, p->freezeDuration, 1.0f});
+                // if this was a heal AoE, apply heals to champions on board
+                if (p->isHeal) {
+                    for (auto &chptr : board) {
+                        if (!chptr || !chptr->isAlive || chptr->components.empty()) continue;
+                        auto tc = dynamic_cast<TransformComponent*>(chptr->components[0].get()); if (!tc) continue;
+                        float d = Vector2Distance(tc->position, p->position);
+                        if (d <= p->areaRadius) {
+                            int before = (int)chptr->stats.hp;
+                            chptr->stats.hp = std::min(chptr->stats.hp + p->healAmount, chptr->stats.maxHp);
+                            int delta = (int)fmaxf(0.0f, chptr->stats.hp - before);
+                            if (delta > 0) damagePopups.emplace_back(tc->position, delta, true, true);
+                        }
+                    }
+                } else {
+                    // apply AoE damage if any
+                    if (p->areaRadius > 0.0f) {
+                        for (auto &e : enemies) {
+                            Vector2 epos = e->position;
+                            if (Vector2Distance(epos, p->position) <= p->areaRadius) {
+                                int delta = DealDamageToCreep(e, p->damage);
+                                // spawn a damage popup at the world position using effective delta
+                                if (delta > 0) {
+                                    damagePopups.emplace_back(epos, delta, p->isMagicDamage);
+                                    AddImpactEffect(epos, p->projectileColor, p->isUltimate ? p->areaRadius : 18.0f, p->isSlash);
+                                    BloodEffect be; be.pos = epos; be.life = 0.0f; be.duration = 0.4f; be.radius = fminf(12.0f, 3.0f + (float)delta * 0.3f);
+                                    bloodEffects.push_back(be);
+                                }
+                                if (p->applyFreeze) {
+                                    e->statusEffects.push_back({StatusEffectType::Stun, p->freezeDuration, 1.0f});
+                                }
+                                if (e->stats.hp <= 0) e->isAlive = false;
                             }
-                            if (e->stats.hp <= 0) e->isAlive = false;
                         }
                     }
                 }
@@ -889,19 +1637,23 @@ public:
                     if (p->areaRadius > 0.0f) {
                         for (auto &e2 : enemies) {
                             if (Vector2Distance(e2->position, p->position) <= p->areaRadius) {
-                                float before = e2->stats.hp;
-                                e2->stats.hp -= p->damage;
-                                int delta = (int)fmaxf(0.0f, before - e2->stats.hp);
-                                if (delta > 0) damagePopups.emplace_back(e2->position, delta, p->isMagicDamage);
+                                int delta = DealDamageToCreep(e2, p->damage);
+                                if (delta > 0) {
+                                    damagePopups.emplace_back(e2->position, delta, p->isMagicDamage);
+                                    AddImpactEffect(e2->position, p->projectileColor, p->isUltimate ? p->areaRadius : 18.0f, p->isSlash);
+                                }
                                 if (p->applyFreeze) e2->statusEffects.push_back({StatusEffectType::Stun, p->freezeDuration, 1.0f});
                                 if (e2->stats.hp <= 0) e2->isAlive = false;
                             }
                         }
                     } else {
-                        float before = e->stats.hp;
-                        e->stats.hp -= p->damage;
-                        int delta = (int)fmaxf(0.0f, before - e->stats.hp);
-                        if (delta > 0) damagePopups.emplace_back(e->position, delta, p->isMagicDamage);
+                        int delta = DealDamageToCreep(e, p->damage);
+                            if (delta > 0) {
+                                damagePopups.emplace_back(e->position, delta, p->isMagicDamage);
+                                AddImpactEffect(e->position, p->projectileColor, 18.0f, p->isSlash);
+                                BloodEffect be; be.pos = e->position; be.life = 0.0f; be.duration = 0.4f; be.radius = fminf(12.0f, 3.0f + (float)delta * 0.3f);
+                                bloodEffects.push_back(be);
+                            }
                         if (p->applyFreeze) e->statusEffects.push_back({StatusEffectType::Stun, p->freezeDuration, 1.0f});
                         if (e->stats.hp <= 0) e->isAlive = false;
                     }
@@ -918,16 +1670,41 @@ public:
 
         // Remove dead or finished creeps
         std::vector<std::shared_ptr<Creep>> toRemove;
+        std::vector<std::shared_ptr<Creep>> splitParents;
         for (auto& e : enemies) {
             if (e->currentWaypoint >= (int)e->waypoints.size() || e->stats.hp <= 0 || e->isAlive == false) {
                 if (e->stats.hp <= 0 || e->isAlive == false) {
-                    shop.gold += e->goldReward;
+                    if (!e->removalProcessed) {
+                        e->removalProcessed = true;
+                        AddDeathEffect(e);
+                        if (e->role == "Splitter") splitParents.push_back(e);
+                        if (e->type == CreepType::BOSS || e->name == "Boss") StartScreenShake(8.0f, 0.35f);
+                        // Award only 80% of the base gold reward when killing creeps (reduced by 20%)
+                        int award = (int)floorf((float)e->goldReward * 0.8f);
+                        if (award <= 0) award = 0;
+                        shop.gold += award;
+                        // Item drop roll: pick an item from global pool randomly and roll chance
+                        if (!globalItemPool.empty()) {
+                            // Choose a random item candidate
+                            int idx = rand() % globalItemPool.size();
+                            Item candidate = globalItemPool[idx];
+                            float roll = (float)rand() / (float)RAND_MAX;
+                            float chance = (e->type == CreepType::BOSS) ? ITEM_DROP_CHANCE_BOSS : (ITEM_DROP_CHANCE_NORMAL_MIN + ((float)rand()/(float)RAND_MAX) * (ITEM_DROP_CHANCE_NORMAL_MAX - ITEM_DROP_CHANCE_NORMAL_MIN));
+                            if (roll <= chance) {
+                                // spawn item into droppedItems
+                                candidate.LoadIconFallback();
+                                droppedItems.push_back(candidate);
+                            }
+                        }
+                    }
                 } else {
                     playerHP -= e->damageToPlayer;
+                    StartScreenShake(6.0f, 0.25f);
                 }
                 toRemove.push_back(e);
             }
         }
+        for (auto &sp : splitParents) SpawnSplitterChildren(sp);
         for (auto& r : toRemove) {
             auto it = std::find(enemies.begin(), enemies.end(), r);
             if (it != enemies.end()) enemies.erase(it);
@@ -935,33 +1712,147 @@ public:
 
         // Check end combat
         if (enemies.empty() && creepsSpawned >= creepsToSpawn) {
-            phase = GamePhase::PREPARATION_PHASE;
-            // bump wave and slowly increase creep count
-            waveNumber++;
-            creepsToSpawn = 10 + (waveNumber - 1) * 2;
-            // Award interest: +1 gold per 10 gold on hand, capped at +5
-            lastInterestAwarded = std::min(5, shop.gold / 10);
-            if (lastInterestAwarded > 0) shop.gold += lastInterestAwarded;
-            // Free auto-reroll the shop after wave ends
-            shop.Reroll(currentShop, playerLevel);
-            // reset spawn counters for next combat
-            creepsSpawned = 0;
-            spawnTimer = 0.0f;
+            EndCombatRound();
+        }
+    }
+
+    // Draw champion info panel on the left side (between bench and shop)
+    void DrawChampionInfoPanel() {
+        const int px = 10;
+        const int py = 160;
+        const int pw = 260;
+        const int ph = 420;
+
+        // Background
+        DrawRectangle(px, py, pw, ph, Fade(BLACK, 0.82f));
+        DrawRectangleLinesEx({(float)px, (float)py, (float)pw, (float)ph}, 2, Fade(GOLD, 0.7f));
+
+        if (!selectedChamp) {
+            DrawText("Select a champion", px + 10, py + 20, 14, Fade(LIGHTGRAY, 0.6f));
+            DrawText("to view details", px + 10, py + 38, 14, Fade(LIGHTGRAY, 0.6f));
+            return;
+        }
+
+        Champion* c = selectedChamp;
+        int y = py + 8;
+
+        // Header: name + star
+        std::string header = c->championName;
+        for (int s = 0; s < c->starLevel; ++s) header += "*";
+        DrawText(header.c_str(), px + 8, y, 18, GOLD);
+        y += 24;
+
+        // Cost badge
+        Color costCol = (c->cost == 1) ? GRAY : (c->cost == 2) ? GREEN : (c->cost == 3) ? BLUE : (c->cost == 4) ? PURPLE : GOLD;
+        DrawText(TextFormat("%ig  %s", c->cost, c->isMelee ? "Melee" : "Ranged"), px + 8, y, 13, costCol);
+        y += 18;
+
+        // Traits
+        std::string traitStr;
+        for (auto t : c->traits) {
+            switch(t) {
+                case Trait::IONIA: traitStr += "Ionia "; break;
+                case Trait::WARRIOR: traitStr += "Warrior "; break;
+                case Trait::MAGE: traitStr += "Mage "; break;
+                case Trait::RANGER: traitStr += "Ranger "; break;
+                case Trait::TANK: traitStr += "Tank "; break;
+                case Trait::ASSASSIN: traitStr += "Assassin "; break;
+                case Trait::BRUISER: traitStr += "Bruiser "; break;
+                case Trait::SORCERER: traitStr += "Sorcerer "; break;
+                case Trait::DIVINE: traitStr += "Divine "; break;
+                case Trait::DARKSTAR: traitStr += "Darkstar "; break;
+                default: traitStr += "? "; break;
+            }
+        }
+        if (!traitStr.empty()) { DrawText(traitStr.c_str(), px + 8, y, 12, SKYBLUE); y += 16; }
+
+        // Divider
+        DrawLine(px + 4, y + 2, px + pw - 4, y + 2, Fade(LIGHTGRAY, 0.3f));
+        y += 8;
+
+        // Stats
+        auto statLine = [&](const char* label, const char* val, Color col) {
+            DrawText(label, px + 8, y, 13, Fade(LIGHTGRAY, 0.8f));
+            DrawText(val, px + 120, y, 13, col);
+            y += 17;
+        };
+
+        statLine("HP",           TextFormat("%.0f / %.0f", c->stats.hp, c->stats.maxHp),  GREEN);
+        statLine("AD",           TextFormat("%.1f", c->stats.ad),                          ORANGE);
+        statLine("AP",           TextFormat("%.1f", c->stats.magicPower),                  SKYBLUE);
+        statLine("Atk Speed",    TextFormat("%.2f /s", c->stats.attackSpeed),              YELLOW);
+        statLine("Range",        TextFormat("%.1f tiles", c->stats.range),                 WHITE);
+        statLine("Phys Armor",   TextFormat("%.0f", c->stats.physicalResist),              Fade(ORANGE, 0.8f));
+        statLine("Magic Resist", TextFormat("%.0f", c->stats.magicResist),                 Fade(SKYBLUE, 0.8f));
+        statLine("Mana",         TextFormat("%d / %d", c->stats.mana, c->stats.maxMana),   BLUE);
+        if (c->placementBonusApplied) {
+            DrawText("Placement", px + 8, y, 13, GOLD);
+            DrawText(c->placementBonusLabel.c_str(), px + 82, y, 10, GOLD);
+            y += 17;
+        }
+
+        // HP bar
+        float hpFrac = (c->stats.maxHp > 0) ? (c->stats.hp / c->stats.maxHp) : 0.0f;
+        Color hpCol = (hpFrac > 0.5f) ? GREEN : (hpFrac > 0.2f ? YELLOW : RED);
+        DrawRectangle(px + 8, y, pw - 16, 8, Fade(DARKGRAY, 0.8f));
+        DrawRectangle(px + 8, y, (int)((pw - 16) * hpFrac), 8, hpCol);
+        y += 14;
+
+        // Divider
+        DrawLine(px + 4, y + 2, px + pw - 4, y + 2, Fade(LIGHTGRAY, 0.3f));
+        y += 8;
+
+        // Equipped items section
+        DrawText("Items (click to unequip):", px + 8, y, 12, GOLD);
+        y += 16;
+
+        int slotSize = 52;
+        int slotPad = 6;
+        int maxItems = MAX_ITEMS_PER_CHAMPION;
+        for (int si = 0; si < maxItems; ++si) {
+            int sx = px + 10 + si * (slotSize + slotPad);
+            int sy = y;
+            bool hasItem = si < (int)c->items.size();
+            // Slot background
+            DrawRectangle(sx, sy, slotSize, slotSize, Fade(DARKGRAY, 0.9f));
+            if (hasItem) {
+                // Highlight slot on hover
+                Vector2 mp = GetMousePosition();
+                bool hovered = (mp.x >= sx && mp.x <= sx + slotSize && mp.y >= sy && mp.y <= sy + slotSize);
+                DrawRectangleLinesEx({(float)sx, (float)sy, (float)slotSize, (float)slotSize}, hovered ? 3 : 2, hovered ? RED : PURPLE);
+                // Draw item icon
+                Item &it = c->items[si];
+                if (it.icon.id == 0) it.LoadIconFallback();
+                Rectangle src = {0, 0, (float)it.icon.width, (float)it.icon.height};
+                Rectangle dst = {(float)sx + 2, (float)sy + 2, (float)(slotSize - 4), (float)(slotSize - 4)};
+                DrawTexturePro(it.icon, src, dst, {0, 0}, 0.0f, WHITE);
+                // Name below
+                DrawText(it.name.c_str(), sx, sy + slotSize + 2, 9, WHITE);
+            } else {
+                DrawRectangleLinesEx({(float)sx, (float)sy, (float)slotSize, (float)slotSize}, 1, Fade(GRAY, 0.4f));
+                DrawText("+", sx + slotSize/2 - 5, sy + slotSize/2 - 8, 18, Fade(GRAY, 0.3f));
+            }
         }
     }
 
     //Vẽ shop UI
     void DrawShopUI() {
         // Vẽ nền Shop
-        DrawRectangle(0, shopStartY, 1280, 120, GRAY);
-        DrawRectangleLinesEx({0, (float)shopStartY, 1280, 120}, 2, DARKGRAY);
+        DrawRectangle(0, shopStartY, 1580, 120, GRAY);
+        DrawRectangleLinesEx({0, (float)shopStartY, 1580, 120}, 2, DARKGRAY);
         DrawText("SHOP", 20, shopStartY + 10, 24, WHITE);
 
         // Vẽ các ô tướng trong shop
         for (size_t i = 0; i < currentShop.size(); i++) {
             Rectangle itemRect = {(float)(shopStartX + i * shopItemSpacing), (float)(shopStartY + 10), (float)shopItemSize, 120.0f};
+            std::string completion = ShopTraitCompletion(currentShop[i].champion);
             DrawRectangleRec(itemRect, DARKGRAY); // Nền ô tướng
-            DrawRectangleLinesEx(itemRect, 3, LIGHTGRAY);
+            if (!completion.empty()) {
+                float pulse = 0.55f + 0.45f * sinf((float)GetTime() * 6.0f);
+                DrawRectangleRec(itemRect, Fade(GOLD, 0.10f + pulse * 0.12f));
+                DrawRectangleLinesEx({itemRect.x - 3, itemRect.y - 3, itemRect.width + 6, itemRect.height + 6}, 4, GOLD);
+            }
+            DrawRectangleLinesEx(itemRect, 3, completion.empty() ? LIGHTGRAY : GOLD);
 
             // Vẽ icon tướng từ Champion object (nếu đã load texture)
             if (currentShop[i].champion) {
@@ -999,6 +1890,10 @@ public:
             DrawRectangle(itemRect.x + 5, itemRect.y + 5, 35, 25, Fade(BLACK, 0.7f));
             DrawText(costText.c_str(), itemRect.x + 8, itemRect.y + 8, 16, costColor);
             DrawText(currentShop[i].name.c_str(), itemRect.x, itemRect.y + itemRect.height - 18, 14, WHITE);
+            if (!completion.empty()) {
+                DrawRectangle(itemRect.x + 4, itemRect.y + itemRect.height - 38, itemRect.width - 8, 17, Fade(BLACK, 0.75f));
+                DrawText(completion.c_str(), itemRect.x + 8, itemRect.y + itemRect.height - 35, 11, GOLD);
+            }
         }
 
         // Vẽ nút Reroll
@@ -1021,6 +1916,24 @@ public:
             Rectangle readyBtn = {1000.0f, (float)shopStartY + 70.0f, 200.0f, 40.0f};
             DrawRectangleRec(readyBtn, GREEN);
             DrawText("Ready", 1070, shopStartY + 80, 20, BLACK);
+
+            DrawText("NEXT", 1220, shopStartY + 70, 12, WHITE);
+            int previewCount = std::min(5, creepsToSpawn);
+            for (int i = 0; i < previewCount; ++i) {
+                std::string creepName = CreepNameForWaveSlot(i);
+                Texture2D icon = GetCreepIcon(creepName);
+                int x = 1220 + i * 42;
+                int y = shopStartY + 88;
+                DrawCircle(x + 15, y + 15, 17, Fade(BLACK, 0.35f));
+                if (icon.id != 0) {
+                    Rectangle src = {0, 0, (float)icon.width, (float)icon.height};
+                    Rectangle dst = {(float)x, (float)y, 30.0f, 30.0f};
+                    DrawTexturePro(icon, src, dst, {0, 0}, 0.0f, WHITE);
+                } else {
+                    DrawCircle(x + 15, y + 15, 14, RED);
+                }
+                if (creepName == "Boss") DrawText("!", x + 23, y - 2, 14, GOLD);
+            }
         }
         
         // Giá vàng/HP/Level được vẽ ở góc phải màn hình trong Draw() để tránh overlap
@@ -1047,6 +1960,11 @@ public:
                 tc->position = {(float)(benchStartX + i * benchSlotSpacing + benchSlotSize / 2), (float)(benchStartY + benchSlotSize / 2)};
             }
 
+            if (bench[i]->starLevel >= 2) {
+                Color aura = (bench[i]->starLevel >= 3) ? GOLD : LIGHTGRAY;
+                DrawCircleV(tc->position, 50.0f, Fade(aura, bench[i]->starLevel >= 3 ? 0.20f : 0.13f));
+                DrawCircleLines((int)tc->position.x, (int)tc->position.y, 50.0f, Fade(aura, 0.7f));
+            }
             if (bench[i]->icon.id != 0) {
                 float maxW = 100.0f;
                 float maxH = 100.0f;
@@ -1062,9 +1980,14 @@ public:
 
                 Rectangle src = {0, 0, iw, ih};
                 Rectangle dst = {dx, dy, dw, dh};
-                DrawTexturePro(bench[i]->icon, src, dst, {0, 0}, 0.0f, WHITE);
+                Color tint = (bench[i]->starLevel >= 3) ? Color{255, 230, 130, 255} : (bench[i]->starLevel == 2 ? Color{210, 225, 235, 255} : WHITE);
+                DrawTexturePro(bench[i]->icon, src, dst, {0, 0}, 0.0f, tint);
             } else {
                 DrawCircleV(tc->position, 28, GREEN);
+            }
+            for (int s = 0; s < bench[i]->starLevel; ++s) {
+                float sx = tc->position.x - (bench[i]->starLevel * 8) + s * 16;
+                DrawText("*", (int)sx, (int)(tc->position.y - 48), 18, bench[i]->starLevel == 2 ? LIGHTGRAY : GOLD);
             }
             DrawText(bench[i]->name.c_str(), tc->position.x - 25, tc->position.y + 55, 14, WHITE);
         }
@@ -1109,9 +2032,9 @@ public:
             {Trait::TECH,       {"TECH",      "2/4",  "+DMG",             {100, 200, 200, 255}}},
         };
 
-        // Position on the right side, between bench and shop (y between bench end and shop start)
-        int panelX = 1150;
-        int panelY = 150;  // below bench area (benchStartY + benchSlotSize = 50+100 = 150)
+        // Position on the right side column, below stats
+        int panelX = 1290;
+        int panelY = 110;  // below the stats text
         int panelW = 120;
         int yOffset = 0;
         int lineCount = 0;
@@ -1143,10 +2066,28 @@ public:
     }
 
     void Draw() {
+        // Validate selectedChamp — clear if the champion no longer exists on board or bench
+        if (selectedChamp) {
+            bool found = false;
+            for (auto &c : board)  if (c.get() == selectedChamp) { found = true; break; }
+            if (!found) for (auto &b : bench) if (b.get() == selectedChamp) { found = true; break; }
+            if (!found) selectedChamp = nullptr;
+        }
         BeginDrawing();
         ClearBackground(DARKGRAY);
-        int startX = (1280 - (GRID_WIDTH * TILE_SIZE)) / 2;
+        int startX = (1580 - (GRID_WIDTH * TILE_SIZE)) / 2;
         int startY = 190;
+        renderOffset = {0.0f, 0.0f};
+        if (screenShakeTimer > 0.0f && screenShakeDuration > 0.0f) {
+            float shakeT = screenShakeTimer / screenShakeDuration;
+            int mag = (int)(screenShakeMagnitude * shakeT);
+            if (mag > 0) {
+                renderOffset.x = (float)((rand() % (mag * 2 + 1)) - mag);
+                renderOffset.y = (float)((rand() % (mag * 2 + 1)) - mag);
+                startX += (int)renderOffset.x;
+                startY += (int)renderOffset.y;
+            }
+        }
 
         DrawText("BOARD", startX, startY - 30, 24, WHITE);
         DrawRectangle(startX - 8, startY - 8, GRID_WIDTH * TILE_SIZE + 16, GRID_HEIGHT * TILE_SIZE + 16, Fade(BLACK, 0.45f));
@@ -1214,6 +2155,26 @@ public:
             if (!tc) continue;
 
             Vector2 renderPos = {startX + tc->position.x, startY + tc->position.y};
+            if (c->starLevel >= 2) {
+                Color aura = (c->starLevel >= 3) ? GOLD : LIGHTGRAY;
+                float pulse = 0.5f + 0.5f * sinf((float)GetTime() * 5.0f + renderPos.x * 0.01f);
+                DrawCircleV(renderPos, 42.0f + pulse * 5.0f, Fade(aura, c->starLevel >= 3 ? 0.24f : 0.16f));
+                DrawCircleLines((int)renderPos.x, (int)renderPos.y, 42.0f + pulse * 4.0f, Fade(aura, 0.75f));
+                for (int spark = 0; spark < c->starLevel * 5; ++spark) {
+                    float ang = (float)GetTime() * (1.4f + spark * 0.1f) + spark * (2.0f * PI / (c->starLevel * 5));
+                    Vector2 sp = {renderPos.x + cosf(ang) * (35.0f + pulse * 6.0f), renderPos.y + sinf(ang) * (35.0f + pulse * 6.0f)};
+                    DrawCircleV(sp, c->starLevel >= 3 ? 2.0f : 1.5f, Fade(aura, 0.8f));
+                }
+            }
+            Color championTint = WHITE;
+            if (c->hitFlashTimer > 0.0f) {
+                championTint = WHITE;
+                DrawCircleV(renderPos, 38.0f, Fade(WHITE, c->hitFlashTimer / 0.16f * 0.55f));
+            } else if (c->starLevel >= 3) {
+                championTint = {255, 230, 130, 255};
+            } else if (c->starLevel == 2) {
+                championTint = {210, 225, 235, 255};
+            }
             if (c->icon.id != 0) {
                 float maxW = 80.0f;
                 float maxH = 80.0f;
@@ -1229,9 +2190,13 @@ public:
 
                 Rectangle src = {0, 0, iw, ih};
                 Rectangle dst = {dx, dy, dw, dh};
-                DrawTexturePro(c->icon, src, dst, {0, 0}, 0.0f, WHITE);
+                DrawTexturePro(c->icon, src, dst, {0, 0}, 0.0f, championTint);
             } else {
                 DrawCircleV(renderPos, 24, BLUE);
+            }
+            // Draw ultimate-ready glow if mana full
+            if (c->stats.mana >= c->stats.maxMana) {
+                DrawCircleV(renderPos, 44, Fade({180,240,255,200}, 0.55f));
             }
             // Draw HP bar and value above champion
             int hpBarWidth = 40;
@@ -1247,14 +2212,15 @@ public:
             for (int s = 0; s < c->starLevel; ++s) {
                 float sx = renderPos.x - (c->starLevel * 8) + s * 16;
                 float sy = renderPos.y - 36;
-                DrawText("*", (int)sx, (int)sy, 18, GOLD);
+                Color starColor = (c->starLevel >= 3) ? GOLD : (c->starLevel == 2 ? LIGHTGRAY : GOLD);
+                DrawText("*", (int)sx, (int)sy, 18, starColor);
             }
         }
 
         // Hover preview: if dragging, compute grid cell from mouse position and highlight it
         if (draggingChamp) {
             Vector2 m = GetMousePosition();
-            int startX = (1280 - (GRID_WIDTH * TILE_SIZE)) / 2;
+            int startX = (1580 - (GRID_WIDTH * TILE_SIZE)) / 2;
             int startY = 190;
             int lx = (int)m.x - startX;
             int ly = (int)m.y - startY;
@@ -1264,42 +2230,138 @@ public:
                 Rectangle cell = GetBoardCellRect(gx, gy);
                 DrawRectangleRec({cell.x + 4, cell.y + 4, cell.width - 8, cell.height - 8}, Fade(GREEN, 0.25f));
                 DrawRectangleLinesEx(cell, 3, GREEN);
+                int labelY = (int)cell.y - 18;
+                if (IsFrontlineCell(gx, gy)) { DrawText("Frontline", (int)cell.x + 4, labelY, 10, ORANGE); labelY -= 12; }
+                if (IsBacklineCell(gx, gy)) { DrawText("Backline", (int)cell.x + 4, labelY, 10, LIME); labelY -= 12; }
+                if (IsCornerCell(gx, gy)) DrawText("Corner", (int)cell.x + 4, labelY, 10, SKYBLUE);
             }
         }
 
         // Draw creeps
         for (auto& e : enemies) {
             Vector2 renderPos = {startX + e->position.x, startY + e->position.y};
-            DrawCircleV(renderPos, 20, RED);
+            if (e->icon.id != 0) {
+                float size = (e->type == CreepType::BOSS || e->name == "Boss") ? 54.0f : 42.0f;
+                Rectangle src = {0, 0, (float)e->icon.width, (float)e->icon.height};
+                Rectangle dst = {renderPos.x - size / 2.0f, renderPos.y - size / 2.0f, size, size};
+                DrawCircleV(renderPos, size * 0.55f, Fade(BLACK, 0.25f));
+                DrawTexturePro(e->icon, src, dst, {0, 0}, 0.0f, WHITE);
+            } else {
+                DrawCircleV(renderPos, 20, RED);
+            }
+            if (e->shield > 0.0f && e->maxShield > 0.0f) {
+                DrawRectangle(renderPos.x - 24, renderPos.y - 47, 48, 5, Fade(DARKGRAY, 0.8f));
+                DrawRectangle(renderPos.x - 24, renderPos.y - 47, (int)(48.0f * (e->shield / e->maxShield)), 5, SKYBLUE);
+            }
             DrawText(TextFormat("HP: %i", (int)e->stats.hp), renderPos.x - 15, renderPos.y - 35, 10, WHITE);
+            Color roleColor = (e->role == "Fast Runner") ? LIME : (e->role == "Tank" ? ORANGE : (e->role == "Ranged" ? SKYBLUE : (e->role == "Shielded Boss" ? GOLD : LIGHTGRAY)));
+            if (e->role != "Normal") DrawText(e->role.c_str(), renderPos.x - 24, renderPos.y + 28, 10, roleColor);
         }
 
-        // Debug overlay: if mouse hovering over a board champion, show DPS and estimated TTK
-        Vector2 mpos = GetMousePosition();
-        bool drewDebug = false;
-        (void)drewDebug; // suppress unused warning
-        for (auto &c : board) {
-            if (c->components.empty()) continue;
-            auto tc = dynamic_cast<TransformComponent*>(c->components[0].get());
-            if (!tc) continue;
-            Vector2 renderPos = {startX + tc->position.x, startY + tc->position.y};
-            if (CheckCollisionPointCircle(mpos, renderPos, 32)) {
-                // find nearest enemy
-                std::shared_ptr<Creep> nearest = nullptr; float nd = 1e9f;
-                for (auto &e : enemies) {
-                    Vector2 er = {startX + e->position.x, startY + e->position.y};
-                    float d = Vector2Distance(er, renderPos);
-                    if (d < nd) { nd = d; nearest = e; }
+        DrawTargetingDebug(startX, startY);
+
+            // Draw item panel on the left between bench and shop
+            {
+                int panelX = 1290;
+                int panelY = 150;
+                int panelW = ITEM_PANEL_WIDTH;
+                int panelH = 420;
+                DrawRectangle(panelX, panelY, panelW, panelH, Fade(DARKGRAY, 0.9f));
+                DrawRectangleLinesEx({(float)panelX, (float)panelY, (float)panelW, (float)panelH}, 2, LIGHTGRAY);
+                DrawText("Items", panelX + 8, panelY + 6, 16, GOLD);
+                // draw items in two columns
+                int cellSize = ITEM_ICON_SIZE + ITEM_PANEL_PADDING;
+                for (int i = 0; i < (int)droppedItems.size(); ++i) {
+                    int row = i / ITEM_PANEL_COLS;
+                    int col = i % ITEM_PANEL_COLS;
+                    int x = panelX + 8 + col * cellSize;
+                    int y = panelY + 32 + row * cellSize - (int)itemPanelScroll;
+                    if (y + ITEM_ICON_SIZE < panelY || y > panelY + panelH) continue; // clipping
+                    // draw icon (fallback loaded earlier)
+                    if (droppedItems[i].icon.id == 0) droppedItems[i].LoadIconFallback();
+                    Rectangle src = {0,0,(float)droppedItems[i].icon.width,(float)droppedItems[i].icon.height};
+                    Rectangle dst = {(float)x, (float)y, (float)ITEM_ICON_SIZE, (float)ITEM_ICON_SIZE};
+                    DrawTexturePro(droppedItems[i].icon, src, dst, {0,0}, 0.0f, WHITE);
+                    DrawRectangleLinesEx({(float)x, (float)y, (float)ITEM_ICON_SIZE, (float)ITEM_ICON_SIZE}, 2, PURPLE);
+                    DrawText(droppedItems[i].name.c_str(), x, y + ITEM_ICON_SIZE + 2, 10, WHITE);
                 }
-                if (nearest) {
-                    float dps = StatRegistry::ComputeDPS(c->stats, nearest->stats);
-                    float ttk = StatRegistry::EstimateTTK(c->stats, nearest->stats);
-                    DrawRectangle(20, 600, 320, 80, Fade(BLACK, 0.6f));
-                    DrawText(TextFormat("Champion: %s", c->name.c_str()), 30, 610, 14, WHITE);
-                    DrawText(TextFormat("DPS: %.1f  TTK: %.2fs", dps, ttk), 30, 630, 14, WHITE);
-                    drewDebug = true;
+            }
+
+        // Draw blood effects
+        for (auto &b : bloodEffects) {
+            Vector2 rp = {startX + b.pos.x, startY + b.pos.y};
+            float t = (b.life / b.duration);
+            float alpha = 1.0f - t;
+            Color col = Fade(RED, alpha);
+            DrawCircleV(rp, b.radius * (1.0f - t), col);
+        }
+
+        for (auto &fx : deathEffects) {
+            Vector2 rp = {startX + fx.pos.x, startY + fx.pos.y};
+            float t = fx.life / fx.duration;
+            float alpha = 1.0f - t;
+            DrawCircleLines((int)rp.x, (int)rp.y, fx.radius + t * 36.0f, Fade(fx.color, alpha));
+            for (int i = 0; i < 8; ++i) {
+                float ang = i * (2.0f * PI / 8.0f) + t * 2.0f;
+                Vector2 shard = {rp.x + cosf(ang) * t * fx.radius, rp.y + sinf(ang) * t * fx.radius};
+                DrawCircleV(shard, 3.0f * alpha, Fade(fx.color, alpha));
+            }
+            if (fx.icon.id != 0) {
+                float size = fx.radius * (1.0f - t);
+                Rectangle src = {0, 0, (float)fx.icon.width, (float)fx.icon.height};
+                Rectangle dst = {rp.x - size / 2.0f, rp.y - size / 2.0f, size, size};
+                DrawTexturePro(fx.icon, src, dst, {0, 0}, 0.0f, Fade(WHITE, alpha * 0.7f));
+            }
+        }
+
+        for (auto &fx : impactEffects) {
+            Vector2 rp = {startX + fx.pos.x, startY + fx.pos.y};
+            float t = fx.life / fx.duration;
+            float alpha = 1.0f - t;
+            if (fx.slash) {
+                DrawCircleV(rp, fx.radius * (0.35f + t), Fade(fx.color, 0.16f * alpha));
+                DrawCircleLines((int)rp.x, (int)rp.y, fx.radius * (0.6f + t), Fade(fx.color, 0.75f * alpha));
+            } else {
+                DrawCircleV(rp, fx.radius * (0.25f + t * 0.65f), Fade(fx.color, 0.20f * alpha));
+                DrawCircleLines((int)rp.x, (int)rp.y, fx.radius * (0.5f + t), Fade(fx.color, 0.9f * alpha));
+                DrawCircleV(rp, 3.0f * alpha, Fade(WHITE, alpha));
+            }
+        }
+
+        // Draw champion info panel on left side
+        DrawChampionInfoPanel();
+
+        // Draw dragged item following the cursor
+        if (isDraggingItem) {
+            Vector2 m = GetMousePosition();
+            if (draggingItem.icon.id == 0) draggingItem.LoadIconFallback();
+            // Draw a soft glow ring
+            DrawCircleV(m, ITEM_ICON_SIZE * 0.7f, Fade(PURPLE, 0.18f));
+            Rectangle src = {0, 0, (float)draggingItem.icon.width, (float)draggingItem.icon.height};
+            Rectangle dst = {m.x - ITEM_ICON_SIZE / 2.0f, m.y - ITEM_ICON_SIZE / 2.0f, (float)ITEM_ICON_SIZE, (float)ITEM_ICON_SIZE};
+            DrawTexturePro(draggingItem.icon, src, dst, {0, 0}, 0.0f, WHITE);
+            DrawRectangleLinesEx({dst.x, dst.y, dst.width, dst.height}, 2, PURPLE);
+            DrawText(draggingItem.name.c_str(), (int)(m.x - ITEM_ICON_SIZE / 2.0f), (int)(m.y + ITEM_ICON_SIZE / 2.0f + 2), 11, WHITE);
+            // Highlight any champion under mouse as a valid drop target
+            int bsX2 = (1580 - (GRID_WIDTH * TILE_SIZE)) / 2;
+            int bsY2 = 190;
+            for (auto &c : board) {
+                if (c->components.empty()) continue;
+                auto tc2 = dynamic_cast<TransformComponent*>(c->components[0].get()); if (!tc2) continue;
+                Vector2 rp = {(float)(bsX2) + tc2->position.x, (float)(bsY2) + tc2->position.y};
+                if (CheckCollisionPointCircle(m, rp, 44)) {
+                    DrawCircleLines((int)rp.x, (int)rp.y, 44, Fade(GOLD, 0.85f));
+                    DrawCircleV(rp, 44, Fade(GOLD, 0.12f));
                 }
-                break;
+            }
+            for (auto &b : bench) {
+                if (b->components.empty()) continue;
+                auto tc2 = dynamic_cast<TransformComponent*>(b->components[0].get()); if (!tc2) continue;
+                if (CheckCollisionPointCircle(m, tc2->position, benchSlotSize * 0.5f)) {
+                    DrawRectangleLinesEx({tc2->position.x - benchSlotSize/2.0f, tc2->position.y - benchSlotSize/2.0f,
+                        (float)benchSlotSize, (float)benchSlotSize}, 3, Fade(GOLD, 0.85f));
+                    DrawRectangle(tc2->position.x - benchSlotSize/2, tc2->position.y - benchSlotSize/2, benchSlotSize, benchSlotSize, Fade(GOLD, 0.12f));
+                }
             }
         }
 
@@ -1309,28 +2371,33 @@ public:
             // Draw a short trail in the projectile's movement direction
             Vector2 trailEnd = {renderPos.x - p->velocity.x * 0.03f, renderPos.y - p->velocity.y * 0.03f};
             Color trailColor = p->isMagicDamage ? SKYBLUE : ORANGE;
-            DrawLineEx(trailEnd, renderPos, fmaxf(1.0f, p->radius * 0.6f), trailColor);
+            if (!p->isSlash && Vector2Length(p->velocity) > 0.01f) {
+                DrawLineEx(trailEnd, renderPos, fmaxf(1.0f, p->radius * 0.6f), Fade(trailColor, p->isUltimate ? 0.95f : 0.75f));
+            }
             if (p->isSlash && slashTexture.id != 0) {
                 float iw = (float)slashTexture.width;
                 float ih = (float)slashTexture.height;
-                float lifeFrac = fmaxf(0.0f, p->lifetime / 0.2f);
+                float lifeFrac = (p->maxLifetime > 0.0f) ? fmaxf(0.0f, p->lifetime / p->maxLifetime) : 0.0f;
                 float baseScale = (p->areaRadius > 0.0f) ? (p->areaRadius * 1.0f / ih) : (p->radius * 0.9f / ih);
-                float scale = baseScale * (1.0f + 0.16f * (1.0f - lifeFrac));
+                float scale = baseScale * p->visualScale * (1.0f + 0.28f * (1.0f - lifeFrac));
                 Rectangle src = {0, 0, iw, ih};
                 Rectangle dst = {renderPos.x - (iw*scale)/2.0f, renderPos.y - (ih*scale)/2.0f, iw*scale, ih*scale};
                 float deg = p->rotation * 180.0f / PI;
-                // Stronger glow for ultimates
-                Color glow = p->areaRadius > 0.0f ? Fade(SKYBLUE, 0.28f * (1.0f - lifeFrac)) : Fade(GOLD, 0.16f * (1.0f - lifeFrac));
+                Color glow = p->isUltimate ? Fade(p->projectileColor, 0.34f * (1.0f - lifeFrac)) : Fade(GOLD, 0.24f * (1.0f - lifeFrac));
                 DrawCircleV(renderPos, (iw*scale)/2.0f * 0.7f, glow);
-                DrawTexturePro(slashTexture, src, dst, {iw*scale/2.0f, ih*scale/2.0f}, deg, WHITE);
+                DrawTexturePro(slashTexture, src, dst, {iw*scale/2.0f, ih*scale/2.0f}, deg, p->isUltimate ? p->projectileColor : WHITE);
+                Vector2 a = {renderPos.x + cosf(p->rotation - 0.75f) * p->areaRadius, renderPos.y + sinf(p->rotation - 0.75f) * p->areaRadius};
+                Vector2 b = {renderPos.x + cosf(p->rotation + 0.75f) * p->areaRadius, renderPos.y + sinf(p->rotation + 0.75f) * p->areaRadius};
+                DrawLineEx(a, renderPos, 3.0f, Fade(WHITE, 0.55f * (1.0f - lifeFrac)));
+                DrawLineEx(renderPos, b, 3.0f, Fade(p->projectileColor, 0.65f * (1.0f - lifeFrac)));
             } else {
                 // Draw main projectile using its champion-unique color with a small bright core
-                DrawCircleV(renderPos, p->radius + 2.0f, p->projectileColor);
+                float pulse = p->isUltimate ? (1.0f + 0.18f * sinf((float)GetTime() * 18.0f)) : 1.0f;
+                DrawCircleV(renderPos, (p->radius + 2.0f) * p->visualScale * pulse, Fade(p->projectileColor, p->isUltimate ? 0.9f : 1.0f));
                 DrawCircleV(renderPos, p->radius * 0.5f, WHITE);
                 if (p->areaRadius > 0.0f) {
-                    // Stronger glow for ultimates
-                    DrawCircleV(renderPos, p->areaRadius * 0.7f, Fade(SKYBLUE, 0.18f));
-                    DrawCircleLines((int)renderPos.x, (int)renderPos.y, p->areaRadius, Fade(p->projectileColor, 0.5f));
+                    DrawCircleV(renderPos, p->areaRadius * (p->isUltimate ? 0.85f : 0.65f), Fade(p->projectileColor, p->isUltimate ? 0.20f : 0.12f));
+                    DrawCircleLines((int)renderPos.x, (int)renderPos.y, p->areaRadius, Fade(p->projectileColor, p->isUltimate ? 0.8f : 0.5f));
                 }
             }
         }
@@ -1345,26 +2412,42 @@ public:
             DrawCircle((int)renderPos.x, (int)renderPos.y, 4.0f * (1.0f - t), col);
         }
 
-        // Draw damage popups
+        // Draw damage / heal popups
         for (auto &dp : damagePopups) {
             float t = dp.life / dp.duration;
             Vector2 pos = {startX + dp.position.x, startY + dp.position.y - t * 30.0f};
-            Color col = dp.isMagic ? Fade(SKYBLUE, 1.0f - t) : Fade(ORANGE, 1.0f - t);
-            DrawText(TextFormat("%i", dp.value), (int)pos.x, (int)pos.y, 16, col);
+            Color col;
+            if (dp.isHeal || dp.isHeal == true) col = Fade(LIME, 1.0f - t); // green for heals
+            else col = dp.isMagic ? Fade(SKYBLUE, 1.0f - t) : Fade(ORANGE, 1.0f - t);
+            const char *txt = TextFormat("%i", dp.value);
+            DrawText(txt, (int)pos.x + 1, (int)pos.y + 1, 16, Fade(BLACK, 1.0f - t));
+            DrawText(txt, (int)pos.x, (int)pos.y, 16, col);
         }
 
         DrawShopUI();
          // Vẽ Bench UI
         DrawBench();
-        DrawText(phase == GamePhase::PREPARATION_PHASE ? "PHASE: PREP" : "PHASE: COMBAT", 1100, 10, 20, WHITE);
-        // Display gold, HP, and level in the upper-right corner
-        DrawText(TextFormat("Gold: %i", shop.gold), 1100, 40, 18, YELLOW);
-        if (lastInterestAwarded > 0) DrawText(TextFormat("(+%i)", lastInterestAwarded), 1180, 40, 14, SKYBLUE);
-        DrawText(TextFormat("HP: %i", playerHP), 1100, 65, 18, RED);
-        DrawText(TextFormat("Lv %i  XP: %i/%i", playerLevel, playerXP, xpToNextLevel), 1100, 90, 15, WHITE);
+        DrawText(phase == GamePhase::PREPARATION_PHASE ? "PHASE: PREP" : "PHASE: COMBAT", 1290, 10, 18, WHITE);
+        // Display gold, HP, and level
+        DrawText(TextFormat("Gold: %i", shop.gold), 1290, 35, 18, YELLOW);
+        if (lastInterestAwarded > 0) DrawText(TextFormat("(+%i)", lastInterestAwarded), 1380, 35, 14, SKYBLUE);
+        DrawHeartIcon({1298, 66}, 18.0f, RED);
+        DrawRectangle(1320, 58, 115, 13, Fade(BLACK, 0.55f));
+        DrawRectangle(1320, 58, (int)(115.0f * fmaxf(0.0f, fminf(1.0f, playerHP / 100.0f))), 13, RED);
+        DrawRectangleLinesEx({1320, 58, 115, 13}, 1, LIGHTGRAY);
+        DrawText(TextFormat("%i", playerHP), 1442, 55, 18, WHITE);
+        DrawText(TextFormat("Lv %i  XP: %i/%i", playerLevel, playerXP, xpToNextLevel), 1290, 82, 15, WHITE);
+        for (int si = 0; si < (int)combatSpeedLabels.size(); ++si) {
+            Rectangle btn = {360.0f + si * 64.0f, 14.0f, 58.0f, 24.0f};
+            bool active = si == combatSpeedIndex;
+            DrawRectangleRec(btn, active ? GOLD : Fade(DARKGRAY, 0.85f));
+            DrawRectangleLinesEx(btn, 1, active ? WHITE : GRAY);
+            DrawText(combatSpeedLabels[si].c_str(), (int)btn.x + 6, (int)btn.y + 6, 10, active ? BLACK : LIGHTGRAY);
+        }
         // Draw trait synergy UI
         DrawSynergyUI();
 
+        renderOffset = {0.0f, 0.0f};
         EndDrawing();
     }
 
@@ -1374,7 +2457,8 @@ public:
             HandleInput();
 
             if (phase == GamePhase::COMBAT_PHASE) {
-                UpdateCombat(dt);
+                float speed = combatSpeeds[combatSpeedIndex];
+                if (speed > 0.0f) UpdateCombat(dt * speed);
             }
 
             Draw();

@@ -1,10 +1,10 @@
 #pragma once
-#pragma once
 
 #include "Component.h"
 #include "Stats.h"
 #include "raylib.h"
 #include "raymath.h"
+#include "GameConstants.h"
 
 #include <vector>
 #include <memory>
@@ -50,7 +50,13 @@ public:
     float rotation = 0.0f; // orientation for sprite rendering (radians)
     bool isMagicDamage = false; // whether this projectile deals magic-type damage
     bool hitsChampions = false; // true for creep projectiles that damage champions
+    bool isUltimate = false;
+    float visualScale = 1.0f;
+    float maxLifetime = 5.0f;
     Color projectileColor = {255, 100, 100, 255}; // unique color per champion (default reddish)
+    // Healing support
+    bool isHeal = false; // if true, this projectile heals champions instead of damaging
+    int healAmount = 0;   // integer heal amount applied to champions
 
     Projectile() = default;
     Projectile(const Vector2 &pos, const Vector2 &vel, float r, int dmg, float aoe)
@@ -75,8 +81,10 @@ struct DamagePopup {
     float life = 0.0f;
     float duration = 0.8f;
     bool isMagic = false;
+    bool isHeal = false;
     DamagePopup() = default;
-    DamagePopup(const Vector2 &p, int v, bool magic) : position(p), value(v), life(0.0f), duration(0.8f), isMagic(magic) {}
+    DamagePopup(const Vector2 &p, int v, bool magic) : position(p), value(v), life(0.0f), duration(0.8f), isMagic(magic), isHeal(false) {}
+    DamagePopup(const Vector2 &p, int v, bool magic, bool heal) : position(p), value(v), life(0.0f), duration(0.8f), isMagic(magic), isHeal(heal) {}
 };
 
 // Creep base class
@@ -93,12 +101,17 @@ public:
     // Status effects (stun/slow/burn etc.)
     std::vector<StatusEffect> statusEffects;
     Texture2D icon = {0};
+    std::string role = "Normal";
+    float shield = 0.0f;
+    float maxShield = 0.0f;
+    bool removalProcessed = false;
 
     // Aggro system
-    float aggroDetectionRadius = 150.0f; // radius to detect nearby champions
+    float aggroDetectionRadius = DEFAULT_CREEP_AGGRO_DETECTION_RADIUS; // radius to detect nearby champions
     Entity* aggroTarget = nullptr; // champion that this creep is attacking
     float aggroAttackTimer = 0.0f; // cooldown for creep attacks
-    float aggroAttackSpeed = 5.0f; // attacks per second (high frequency for better gameplay)
+    float aggroAttackSpeed = DEFAULT_CREEP_AGGRO_ATTACK_SPEED; // attacks per second (base)
+    float aggroAttackRange = 80.0f;
     int aggroDamage = 15; // base damage creep deals to champions
 
     Creep() = default;
@@ -125,10 +138,12 @@ public:
             return;
         }
 
-        // Allow creeps to move and attack at the same time, but slow down if attacking
+        // Allow creeps to move and attack at the same time.
+        // Creeps will follow their path waypoints (they do NOT chase champions off-path).
+        // If an aggro target exists, they move slower while attacking but continue along waypoints.
         float moveSpeed = speed;
         if (aggroTarget && aggroTarget->isAlive) {
-            // If attacking, reduce speed (e.g., 50% speed while attacking)
+            // reduce speed while attacking
             moveSpeed *= 0.5f;
         }
 
@@ -152,6 +167,15 @@ public:
         std::vector<std::unique_ptr<Projectile>> out;
         if (!aggroTarget || !aggroTarget->isAlive) return out;
         aggroAttackTimer += dt;
+        // Only attack when within melee range (prevent unlimited range attacks)
+        float attackRange = aggroAttackRange; // pixels
+        Vector2 targetPos = {0,0};
+        if (!aggroTarget->components.empty()) {
+            auto tc = dynamic_cast<TransformComponent*>(aggroTarget->components[0].get()); if (tc) targetPos = tc->position;
+        }
+        float distToTarget = Vector2Distance(targetPos, position);
+        if (distToTarget > attackRange) return out;
+
         if (aggroAttackTimer >= (1.0f / aggroAttackSpeed)) {
             Vector2 targetPos = {0,0};
             if (!aggroTarget->components.empty()) {
@@ -183,4 +207,3 @@ class Dragon : public Creep { public: Dragon(const Texture2D &ic = {}) : Creep(S
 class Bandit : public Creep { public: Bandit(const Texture2D &ic = {}) : Creep(Stats{1000.0f,360.0f,11.0f,0.0f,0.0f,0,0,0.0f,0.0f,20.0f,15.0f}, CreepType::NORMAL, ic, 1, 1) { name = "Bandit"; speed = 70.0f; } };
 class Warg : public Creep { public: Warg(const Texture2D &ic = {}) : Creep(Stats{820.0f,820.0f,22.0f,0.0f,0.0f,0,0,0.0f,0.0f,40.0f,25.0f}, CreepType::NORMAL, ic, 3, 2) { name = "Warg"; speed = 60.0f; } };
 class Golem : public Creep { public: Golem(const Texture2D &ic = {}) : Creep(Stats{1800.0f,1800.0f,60.0f,0.0f,0.0f,0,0,0.0f,0.0f,100.0f,80.0f}, CreepType::NORMAL, ic, 8, 6) { name = "Golem"; speed = 25.0f; } };
-
